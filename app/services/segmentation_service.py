@@ -226,11 +226,22 @@ def _strip_segment_boilerplate(text: str) -> str:
         # Remove leading dashes, colons, newlines left after cutting
         text = re.sub(r'^[\s:\-]+', '', text)
 
-    # Final guard: discard segments that are too short to be real answers.
-    if len(text.strip()) < 60:
+    # Final guard: discard segments that are too short to be real answers
+    # (a bare marker with no content). Kept deliberately low at 10 chars:
+    # a genuine short answer must survive — the old 60-char floor silently
+    # scored short answers 0.
+    if len(text.strip()) < 10:
         return ""
 
     return text
+
+
+def extract_attempted_labels(raw_text: str) -> List[str]:
+    """Public wrapper for _extract_attempted_labels: canonical labels for the
+    questions the student claims to have attempted (from the FUTA
+    "NUMBERS OF THE ANSWERS" header block). Used by grading.py so the
+    grading response can carry a per-question attempted signal."""
+    return _extract_attempted_labels(raw_text)
 
 
 _ATTEMPTED_LIST_RE = re.compile(

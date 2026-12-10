@@ -8,7 +8,7 @@ from fastapi.concurrency import run_in_threadpool
 
 from app.models.response_models import GradeResponse, QuestionResult
 from app.services.ocr_service import extract_text_hybrid
-from app.services.segmentation_service import segment_answers
+from app.services.segmentation_service import segment_answers, extract_attempted_labels
 from app.services.embedding_service import get_embeddings
 from app.services.embeddings import EmbeddingError
 from app.services.scoring_service import calculate_similarity, calculate_final_score
@@ -88,6 +88,12 @@ async def grade_endpoint(
     for i, (k, v) in enumerate(segmented_answers.items()):
         seg_lookup[normalize_question_label(k)] = (i, v)
 
+    # Attempted signal: questions the student claimed in the FUTA
+    # "NUMBERS OF THE ANSWERS" header block. Combined with segment presence
+    # below, this distinguishes "did not attempt" from "attempted but the
+    # answer could not be located".
+    attempted_labels = set(extract_attempted_labels(raw_text))
+
     # Emit answered questions first (in document order) then unanswered ones, so
     # the array index still reflects document order for FIRST_N selection.
     rubric_keys = list(rubric_data.keys())
@@ -110,6 +116,11 @@ async def grade_endpoint(
         rubrics_for_q = rubric_data[question] or []
         target = normalize_question_label(question)
         answer_text = (seg_lookup.get(target, (0, ""))[1] or "").strip()
+
+        # Per-question attempted signal: a segment was found for this
+        # question, or the student listed it as attempted in the header.
+        answer_found = bool(answer_text)
+        attempted = answer_found or target in attempted_labels
 
         rubric_points_raw = [item['point'] for item in rubrics_for_q]
         rubric_texts = [p.strip() for p in rubric_points_raw]
@@ -138,6 +149,8 @@ async def grade_endpoint(
                 matched_concepts=[],
                 partial_concepts=[],
                 missing_concepts=rubric_points_raw,
+                attempted=attempted,
+                answer_found=answer_found,
             ))
             continue
 
@@ -186,7 +199,9 @@ async def grade_endpoint(
             breakdown=similarities,
             matched_concepts=matched,
             partial_concepts=partial,
-            missing_concepts=missing
+            missing_concepts=missing,
+            attempted=attempted,
+            answer_found=True,
         ))
 
     return GradeResponse(student_id=student_id, questions=results)
