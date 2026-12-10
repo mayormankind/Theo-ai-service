@@ -40,19 +40,14 @@ Return ONLY the transcribed text. Nothing else."""
 
 def extract_student_id(text: str) -> str:
     """
-    Extracts Nigerian university matric number from text.
-    Handles formats: IFS/20/4986, CSC/21/1234, etc.
+    Extracts a Nigerian university matric number from text, normalised to
+    the canonical DEPT/YY/NNNN form by the shared normaliser
+    (app/utils/matric.py). Returns "UNKNOWN" when no clean matric is present.
+    Handles formats: IFS/20/4986, CSC/21/1234, IFS12419279, 1FS/24/9293.
     """
-    pattern = re.compile(
-        r'(?i)(?:matric|id|no\.?)?\s*[:\-]*\s*'
-        r'((?:[a-z]{2,5}/)?[0-9]{2,4}/[a-z]{2,5}/[0-9]{3,4}'
-        r'|[a-z]{2,5}/[0-9]{2}/[0-9]{3,4}'
-        r'|[0-9]{2}/[a-z0-9]+)'
-    )
-    match = pattern.search(text)
-    if match:
-        return match.group(1).upper()
-    return "UNKNOWN"
+    from app.utils.matric import extract_matric
+
+    return extract_matric(text) or "UNKNOWN"
 
 
 def image_bytes_to_base64(image_bytes: bytes) -> str:
