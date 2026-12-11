@@ -6,9 +6,16 @@ import os
 import re
 from fastapi.concurrency import run_in_threadpool
 
-from app.models.response_models import GradeResponse, QuestionResult
+from app.models.response_models import (
+    GradeResponse,
+    QuestionResult,
+    SegmentationWarning,
+)
 from app.services.ocr_service import extract_text_hybrid
-from app.services.segmentation_service import segment_answers, extract_attempted_labels
+from app.services.segmentation_service import (
+    segment_answers_with_warnings,
+    extract_attempted_labels,
+)
 from app.services.embedding_service import get_embeddings
 from app.services.embeddings import EmbeddingError
 from app.services.scoring_service import calculate_similarity, calculate_final_score
@@ -80,7 +87,9 @@ async def grade_endpoint(
     # Passing the rubric's canonical labels makes segmentation deterministic and
     # stops answers from merging/fragmenting on unusual labelling styles.
     expected_labels = [normalize_question_label(k) for k in rubric_data.keys()]
-    segmented_answers = segment_answers(raw_text, expected_labels=expected_labels)
+    segmented_answers, segmentation_warnings = segment_answers_with_warnings(
+        raw_text, expected_labels=expected_labels
+    )
 
     # Map canonical label -> (document_order, answer_text). Dict insertion order
     # from the segmenter is document order (top-to-bottom scan).
@@ -93,6 +102,29 @@ async def grade_endpoint(
     # below, this distinguishes "did not attempt" from "attempted but the
     # answer could not be located".
     attempted_labels = set(extract_attempted_labels(raw_text))
+    # Sub-part attempts ("1a") count for their parent question ("1").
+    attempted_parents = {
+        re.sub(r'[a-z]+$', '', label) for label in attempted_labels
+    }
+
+    def _review_for(target: str):
+        """(needs_review, review_reason) from the segmentation warnings.
+
+        A question needs review when a warning names it, names it as the
+        answer another question may be merged into, or is a whole-script
+        warning (LLM fallback split, question=None)."""
+        reasons = []
+        for warning in segmentation_warnings:
+            q = warning.get("question")
+            into = warning.get("suspected_merged_into")
+            touches = (
+                q is None
+                or re.sub(r'[a-z]+$', '', q) == re.sub(r'[a-z]+$', '', target)
+                or (into is not None and into == target)
+            )
+            if touches and warning["reason"] not in reasons:
+                reasons.append(warning["reason"])
+        return bool(reasons), (" ".join(reasons) if reasons else None)
 
     # Emit answered questions first (in document order) then unanswered ones, so
     # the array index still reflects document order for FIRST_N selection.
@@ -120,7 +152,12 @@ async def grade_endpoint(
         # Per-question attempted signal: a segment was found for this
         # question, or the student listed it as attempted in the header.
         answer_found = bool(answer_text)
-        attempted = answer_found or target in attempted_labels
+        attempted = (
+            answer_found
+            or target in attempted_labels
+            or re.sub(r'[a-z]+$', '', target) in attempted_parents
+        )
+        needs_review, review_reason = _review_for(target)
 
         rubric_points_raw = [item['point'] for item in rubrics_for_q]
         rubric_texts = [p.strip() for p in rubric_points_raw]
@@ -151,6 +188,8 @@ async def grade_endpoint(
                 missing_concepts=rubric_points_raw,
                 attempted=attempted,
                 answer_found=answer_found,
+                needs_review=needs_review,
+                review_reason=review_reason,
             ))
             continue
 
@@ -202,6 +241,15 @@ async def grade_endpoint(
             missing_concepts=missing,
             attempted=attempted,
             answer_found=True,
+            needs_review=needs_review,
+            review_reason=review_reason,
         ))
 
-    return GradeResponse(student_id=student_id, questions=results)
+    return GradeResponse(
+        student_id=student_id,
+        questions=results,
+        segmentation_warnings=[
+            SegmentationWarning(**warning)
+            for warning in segmentation_warnings
+        ],
+    )

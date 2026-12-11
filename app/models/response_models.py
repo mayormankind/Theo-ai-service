@@ -2,6 +2,15 @@
 from pydantic import BaseModel
 from typing import List, Optional
 
+class SegmentationWarning(BaseModel):
+    """A segmentation guardrail flag for lecturer review. Warnings never
+    change a score; they say an answer may have been merged, missed, or
+    discarded and the script should be checked before finalising."""
+    code: str
+    question: Optional[str] = None
+    suspected_merged_into: Optional[str] = None
+    reason: str
+
 class QuestionResult(BaseModel):
     question: str
     score: float
@@ -18,7 +27,14 @@ class QuestionResult(BaseModel):
     # failed to find the answer" — both used to score 0 with no distinction.
     attempted: bool = False
     answer_found: bool = False
+    # Segmentation guardrails: needs_review=True when a warning touches this
+    # question (its answer may be merged into / contain another answer, was
+    # discarded as too short, or came from the LLM fallback split).
+    # review_reason is the plain-language explanation for the lecturer.
+    needs_review: bool = False
+    review_reason: Optional[str] = None
 
 class GradeResponse(BaseModel):
     student_id: Optional[str] = "UNKNOWN"
     questions: List[QuestionResult]
+    segmentation_warnings: List[SegmentationWarning] = []
