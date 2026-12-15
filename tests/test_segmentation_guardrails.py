@@ -11,7 +11,9 @@ from unittest import mock
 
 import app.services.segmentation_service as seg
 from app.services.segmentation_service import (
+    SegmentationError,
     extract_attempted_labels,
+    intelligent_segmentation_fallback,
     segment_answers,
     segment_answers_with_warnings,
 )
@@ -286,6 +288,75 @@ class GuardrailWarningTests(unittest.TestCase):
         segments = segment_answers(text, ["1", "2"])
         self.assertIsInstance(segments, dict)
         self.assertEqual(sorted(segments), ["1", "2"])
+
+
+class UncategorizedWipeTests(unittest.TestCase):
+    """Regression: fallback failure used to return {"Uncategorized": text},
+    which graded every question 0 and replaced the previous result."""
+
+    def test_fallback_raises_when_client_unavailable(self):
+        with mock.patch.object(seg, "client", None):
+            with self.assertRaises(SegmentationError):
+                intelligent_segmentation_fallback(LONG, ["1", "2"])
+
+    def test_fallback_raises_on_provider_error(self):
+        broken = mock.Mock()
+        broken.chat.completions.create.side_effect = RuntimeError("down")
+        with mock.patch.object(seg, "client", broken):
+            with self.assertRaises(SegmentationError):
+                intelligent_segmentation_fallback(LONG, ["1", "2"])
+
+    def _client_returning(self, payload):
+        client = mock.Mock()
+        message = mock.Mock()
+        message.content = payload
+        client.chat.completions.create.return_value = mock.Mock(
+            choices=[mock.Mock(message=message)]
+        )
+        return client
+
+    def test_fallback_rejects_uncategorized_only(self):
+        client = self._client_returning('{"Uncategorized": "whole script"}')
+        with mock.patch.object(seg, "client", client):
+            with self.assertRaises(SegmentationError):
+                intelligent_segmentation_fallback(LONG, ["1", "2"])
+
+    def test_fallback_drops_invented_labels(self):
+        client = self._client_returning(
+            '{"1": "real answer", "9": "invented", "Uncategorized": "blob"}'
+        )
+        with mock.patch.object(seg, "client", client):
+            result = intelligent_segmentation_fallback(LONG, ["1", "2"])
+        self.assertEqual(result, {"1": "real answer"})
+
+    def test_no_headings_and_fallback_down_raises_not_blob(self):
+        text = "An answer with no headings at all. " + LONG
+        with mock.patch.object(
+            seg, "intelligent_segmentation_fallback",
+            side_effect=SegmentationError("down"),
+        ):
+            with self.assertRaises(SegmentationError):
+                segment_answers_with_warnings(text, ["1", "2"])
+
+    def test_heuristic_segments_kept_when_fallback_down(self):
+        # Heuristic finds 1 of 4 labels (misses > half), so the LLM
+        # fallback runs; when it fails the heuristic split is kept
+        # with a warning instead of failing or returning a blob.
+        text = "Question 1\n" + LONG
+        with mock.patch.object(
+            seg, "intelligent_segmentation_fallback",
+            side_effect=SegmentationError("down"),
+        ):
+            segments, warnings = segment_answers_with_warnings(
+                text, ["1", "2", "3", "4"]
+            )
+        self.assertIn("1", segments)
+        self.assertNotIn("Uncategorized", segments)
+        self.assertIn("llm_fallback_segmentation", codes(warnings))
+
+    def test_short_text_returns_no_segments_not_blob(self):
+        segments, _warnings = segment_answers_with_warnings("Q1", ["1", "2"])
+        self.assertEqual(segments, {})
 
 
 @unittest.skipUnless(
