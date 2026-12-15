@@ -28,7 +28,11 @@ CRITICAL RULES:
 3. If text is completely illegible, write [illegible] in \
    that position — do not guess
 4. Preserve structure: maintain line breaks, question \
-   numbers, and the order content appears on the page
+   numbers, and the order content appears on the page. Put each \
+   question heading exactly as written (for example QUESTION 1A, \
+   (3B), 2.) on its own line; never merge a heading into the \
+   previous answer paragraph, and keep repeated page headers on \
+   their own lines separate from answer text
 5. Do NOT add any commentary, explanations, or preamble
 6. Do NOT fix spelling or grammar errors — transcribe \
    exactly what the student wrote, errors included

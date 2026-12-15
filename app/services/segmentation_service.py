@@ -81,11 +81,11 @@ _BOILERPLATE_PREFIXES = [
 _LEADING_MARKER = re.compile(
     r'^\s*(?:'
     # Q / Question / Qtn / Qn  + number + optional letter
-    r'(?:questions?|qtn|qn|q)\s*[.:\-]?\s*(?P<qn>\d{1,2})\s*(?:\(\s*(?P<ql>[a-z])\s*\)|(?P<ql2>[a-z])(?=[\s.:)]|$))?'
+    r'(?:questions?|qtn|qn|q)\s*[.:\-_]?\s*(?P<qn>\d{1,2})\s*(?:\(\s*(?P<ql>[a-z])\s*\)|(?P<ql2>[a-z])(?=[\s.:)]|$))?'    r'|(?:questions?|qtn|qn|q)\s*[.:\-_]?\s*(?P<qw>one|two|three|four|five|six|seven|eight|nine|ten)\b\s*(?P<qwl>[a-z])?(?=[\s.:)]|$)'
     # No. / Number / Ans / Answer / Sol / Solution + number
     r'|(?:number|no|ans(?:wer)?|sol(?:ution)?)\s*[.:\-]?\s*(?P<nn>\d{1,2})\s*(?:\(\s*(?P<nl>[a-z])\s*\))?'
-    # (1)  [1]  + optional (a)
-    r'|[\(\[]\s*(?P<pn>\d{1,2})\s*[\)\]]\s*(?:\(\s*(?P<pl>[a-z])\s*\))?'
+    # (1)  [1]  (3B)  [3b]  [AA3]  + optional (a)
+    r'|[\(\[]\s*(?:[a-z]{1,3}\s*)?(?P<pn>\d{1,2})\s*(?P<pl2>[a-z])?\s*[\)\]]\s*(?:\(\s*(?P<pl>[a-z])\s*\))?'
     # 1(a)
     r'|(?P<bn>\d{1,2})\s*\(\s*(?P<bl>[a-z])\s*\)'
     # bare 1a at line start ("1a The answer..." / "1a" alone on the line).
@@ -206,6 +206,11 @@ def _scrub_boilerplate_lines(raw_text: str) -> str:
         r'^\s*on both sides of the paper.*$',
         r'^\s*on a fresh page.*$',
         r'^\s*at the top of each page.*$',
+        r'^\s*page\s+\d+(\s+of\s+\d+)?\s*$',
+        r'^\s*question\s+no\.?\s*(mark|marks|score)?\s*$',
+        r'^\s*(name|matric(ulation)?(\s+no\.?|\s+number)?|course\s+code|course\s+title|department|faculty|level|time\s+allowed|instructions?)\s*[:\-].*$',
+        r'^\s*[A-Z]{2,4}\s?\d{3}\s*$',
+        r'^\s*\[page\s+\d+\]\s*$',
     ]
 
     lines = raw_text.splitlines(keepends=True)
@@ -419,10 +424,13 @@ def _match_leading_marker_detailed(line: str):
         return None
     if m.group("qn"):
         return _norm(m.group("qn"), m.group("ql") or m.group("ql2")), m.end(), "strong"
+    if m.groupdict().get("qw"):
+        words={"one":"1","two":"2","three":"3","four":"4","five":"5","six":"6","seven":"7","eight":"8","nine":"9","ten":"10"}
+        return _norm(words[m.group("qw").lower()], m.group("qwl")), m.end(), "strong"
     if m.group("nn"):
         return _norm(m.group("nn"), m.group("nl")), m.end(), "strong"
     if m.group("pn"):
-        return _norm(m.group("pn"), m.group("pl")), m.end(), "bare"
+        return _norm(m.group("pn"), m.group("pl") or m.groupdict().get("pl2")), m.end(), "bare"
     if m.group("bn"):
         return _norm(m.group("bn"), m.group("bl")), m.end(), "bare"
     if m.group("en"):
@@ -459,13 +467,75 @@ def _detect_markers(raw_text: str):
     markers are kept here so the guardrails can flag them."""
     markers = []
     offset = 0
+    line_starts = set()
     for line in raw_text.splitlines(keepends=True):
+        line_starts.add(offset)
         hit = _match_leading_marker_detailed(line)
         if hit:
             label, consumed, kind = hit
             markers.append((offset, offset + consumed, label, kind))
         offset += len(line)
+    seen = {(m[0], m[2]) for m in markers}
+    for marker in _embedded_markers(raw_text, line_starts):
+        if (marker[0], marker[2]) not in seen:
+            markers.append(marker)
+    markers.sort(key=lambda item: item[0])
     return markers
+
+
+_WORD_NUMBERS = {"one":"1","two":"2","three":"3","four":"4","five":"5","six":"6","seven":"7","eight":"8","nine":"9","ten":"10"}
+_EMBEDDED_STRONG_RE = re.compile(
+    r'(?P<word>QUESTION|Question|Qtn|Qn|Q)\s*[.:\-_]?\s*'
+    r'(?P<num>\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)'
+    r'\s*(?:\(\s*(?P<l1>[a-zA-Z])\s*\)|(?P<l2>[a-zA-Z])(?=[\s.:)\]]|$))?'
+    r'(?P<punct>\s*[:.\-\u2013\u2014])?'
+)
+_EMBEDDED_BRACKET_RE = re.compile(
+    r'[\(\[]\s*(?:[A-Za-z]{1,3}\s*)?(?P<num>\d{1,2})\s*(?P<letter>[a-zA-Z])?\s*[\)\]]'
+)
+_EMBEDDED_SUBPART_RE = re.compile(
+    r'(?<![\w.])(?P<num>\d{1,2})(?P<letter>[a-zA-Z])\s*[.)]\s+(?=[A-Z])'
+)
+
+def _normalise_markdown_headings(text: str) -> str:
+    """OCR sometimes emits markdown around headings (**QUESTION 1**, ## Q2).
+    Strip only heading decoration so line-leading detection can see them."""
+    text = re.sub(r'(?m)^[ \t]*(?:#{1,6}[ \t]+|>[ \t]+)', '', text)
+    text = re.sub(r'(?m)^[ \t]*(?:\*\*|__)(?=[^\n]*(?:question|q\s*\d|\d{1,2}[a-zA-Z]?\s*[.)]))', '', text, flags=re.IGNORECASE)
+    text = re.sub(r'(?m)(\*\*|__)[ \t]*$', '', text)
+    return text
+
+def _embedded_markers(raw_text: str, line_starts: set):
+    """Headings OCR merged into the previous paragraph/page header line.
+    Only strong/bracket/subpart forms, only with heading evidence: all-caps
+    QUESTION, punctuation after the label, sentence boundary before it, or
+    a bracketed label. Cross-references ("as Question 2 shows") lack these
+    and stay prose. Acceptance still requires a rubric/attempted match."""
+    found = []
+    for pattern, kind in ((_EMBEDDED_STRONG_RE, "embedded-strong"),
+                          (_EMBEDDED_BRACKET_RE, "embedded-bare"),
+                          (_EMBEDDED_SUBPART_RE, "embedded-bare")):
+        for m in pattern.finditer(raw_text):
+            start = m.start()
+            line_start = raw_text.rfind("\n", 0, start) + 1
+            if start - line_start <= 3 and line_start in line_starts:
+                continue  # line-leading, already detected
+            before = raw_text[max(0, start - 3):start]
+            sentence_boundary = bool(re.search(r'[.!?;]\s$|\n\s*$', before)) or start == 0
+            if kind == "embedded-strong":
+                caps = m.group("word") == "QUESTION"
+                punct = bool(m.groupdict().get("punct"))
+                if not (caps or punct or sentence_boundary):
+                    continue
+                num = m.group("num").lower()
+                num = _WORD_NUMBERS.get(num, num)
+                label = _norm(num, m.group("l1") or m.group("l2"))
+            else:
+                if kind == "embedded-bare" and pattern is _EMBEDDED_SUBPART_RE and not sentence_boundary:
+                    continue
+                label = _norm(m.group("num"), m.groupdict().get("letter"))
+            found.append((start, m.end(), label, kind))
+    return found
 
 
 def _parent(label: str) -> str:
@@ -697,6 +767,102 @@ def _apply_length_support(warnings: List[dict], segments: dict) -> List[dict]:
 
 
 
+def _repair_segments(segments: dict, expected_labels) -> dict:
+    """Deterministically repair an LLM split: split any segment at an
+    embedded heading for another expected question, move the fragment to
+    that question, merge same-label fragments, drop header-only fragments.
+    The LLM forced to return every rubric key tends to slice one answer
+    across unattempted labels, leaving real headings inside the last
+    segment; this pass puts fragments back under their own headings."""
+    expected = list(expected_labels or [])
+    if not expected:
+        return {k: v.strip() for k, v in segments.items() if v and v.strip()}
+    index = {lbl: i for i, lbl in enumerate(expected)}
+    fragments = {}
+    for label, text in segments.items():
+        mapped = _map_to_expected(str(label), index)
+        if mapped is None or not text or not text.strip():
+            continue
+        # Find embedded headings inside this segment.
+        cuts = []
+        for start, end, found_label, _kind in _embedded_markers(text, set()):
+            target = _map_to_expected(found_label, index)
+            if target is None or _parent(target) == _parent(mapped):
+                continue
+            cuts.append((start, end, target))
+        # Also line-leading headings the LLM left inside a segment.
+        offset = 0
+        for line in text.splitlines(keepends=True):
+            hit = _match_leading_marker_detailed(line)
+            if hit and offset > 0:
+                target = _map_to_expected(hit[0], index)
+                if target is not None and _parent(target) != _parent(mapped):
+                    cuts.append((offset, offset + hit[1], target))
+            offset += len(line)
+        cuts = sorted(set(cuts))
+        if not cuts:
+            fragments.setdefault(mapped, []).append(text.strip())
+            continue
+        first = text[:cuts[0][0]].strip()
+        if first:
+            fragments.setdefault(mapped, []).append(first)
+        for i, (_start, end, target) in enumerate(cuts):
+            stop = cuts[i + 1][0] if i + 1 < len(cuts) else len(text)
+            piece = text[end:stop].strip().lstrip(":.-) ").strip()
+            if piece:
+                fragments.setdefault(target, []).append(piece)
+    repaired = {}
+    for label in expected:
+        parts = fragments.get(label, [])
+        substantial = [part for part in parts if len(part) >= 40]
+        kept = substantial if substantial else parts
+        if kept:
+            repaired[label] = "\n".join(kept).strip()
+    return repaired
+
+
+def _uncertain_labels(segments: dict, expected_labels, attempted) -> list:
+    """Labels whose split is genuinely uncertain after repair: attempted
+    but empty/tiny, or still containing another question's heading.
+    Clean segments are not flagged just because a fallback ran."""
+    expected = list(expected_labels or [])
+    index = {lbl: i for i, lbl in enumerate(expected)}
+    uncertain = []
+    for label in expected:
+        text = segments.get(label, "")
+        attempted_here = any(_parent(a) == _parent(label) for a in attempted)
+        if attempted_here and len(text.strip()) < 40:
+            uncertain.append(label)
+            continue
+        for _start, _end, found, _kind in _embedded_markers(text, set()):
+            target = _map_to_expected(found, index) if index else found
+            if target is not None and _parent(target) != _parent(label):
+                uncertain.append(label)
+                break
+    return uncertain
+
+
+def _fallback_warnings(segments, expected_labels, attempted, unavailable=False):
+    uncertain = _uncertain_labels(segments, expected_labels, attempted)
+    if unavailable:
+        # Split is incomplete and fallback could not run: empty expected
+        # labels are uncertain, found clean answers are not.
+        for label in expected_labels or []:
+            if not segments.get(label, "").strip() and label not in uncertain:
+                uncertain.append(label)
+    if not uncertain and not segments:
+        uncertain = list(expected_labels or [])
+    verb = "was unavailable, so the first split was kept" if unavailable else "was used to split them"
+    return [_warning(
+        "llm_fallback_segmentation",
+        label,
+        None,
+        f"Question {label} could not be separated reliably from its "
+        f"heading, so a fallback method {verb}. Please check this "
+        "answer before finalising.",
+    ) for label in uncertain]
+
+
 def segment_answers(raw_text: str, expected_labels: Optional[List[str]] = None) -> dict:
     """Segment raw OCR text into individual answers (segments only).
 
@@ -736,7 +902,7 @@ def segment_answers_with_warnings(
     (segment_too_short_discarded), and use of the LLM fallback
     (llm_fallback_segmentation).
     """
-    original_text = _normalise_circled_digits(raw_text or "")
+    original_text = _normalise_markdown_headings(_normalise_circled_digits(raw_text or ""))
     # Attempted labels first, from the original text: header stripping below
     # removes the block they live in.
     attempted = _extract_attempted_labels(original_text)
@@ -762,6 +928,21 @@ def segment_answers_with_warnings(
     unlabeled = []         # (line_start_char, answer_start_char) for bare QUESTION blocks
     used = set()
 
+    lines_by_start = {}
+    _off = 0
+    for _line in raw_text.splitlines(keepends=True):
+        lines_by_start[_off] = _line
+        _off += len(_line)
+
+    def heading_like(line_start, answer_start):
+        line = lines_by_start.get(line_start)
+        if line is None:  # embedded marker: judge by following chars
+            rest = raw_text[answer_start:answer_start + 40].strip()
+            return not rest or rest[0] in ":.-)]" or rest[:1].isupper()
+        rest = line[answer_start - line_start:].strip()
+        return not rest or rest[0] in ":.-)]" or len(rest) <= 60
+
+    seen_subparts = set()
     for line_start, answer_start, label, _kind in markers:
         if label == "__UNLABELED__":
             unlabeled.append((line_start, answer_start))
@@ -773,11 +954,22 @@ def segment_answers_with_warnings(
         else:
             mapped = label
 
-        # First occurrence only (guards against list items that
-        # repeat an earlier number deeper inside an answer body).
         if mapped in used:
-            continue
+            # Continuation, not a list item: a repeated strong/embedded
+            # heading, a new sub-part of the same parent (1a ... 2 ... 1b),
+            # or a real heading after an earlier header-only fragment.
+            # Fragments append to the same label in document order; tiny
+            # header fragments are dropped when segments are built.
+            is_new_subpart = (
+                bool(re.search(r'\d[a-z]$', label)) and label not in seen_subparts
+            )
+            strong = _kind in ("strong", "embedded-strong")
+            if not ((strong and heading_like(line_start, answer_start))
+                    or is_new_subpart
+                    or (_kind == "embedded-bare" and heading_like(line_start, answer_start))):
+                continue
         used.add(mapped)
+        seen_subparts.add(label)
         accepted.append((line_start, answer_start, mapped))
 
     # Infer labels for unlabeled QUESTION blocks from document order.
@@ -803,38 +995,34 @@ def segment_answers_with_warnings(
         heuristic_segments: Optional[dict] = None,
     ) -> Tuple[dict, List[dict]]:
         try:
-            segments = intelligent_segmentation_fallback(
+            raw_segments = intelligent_segmentation_fallback(
                 raw_text, merged_labels if merged_labels else expected_labels
             )
         except SegmentationError:
             if not heuristic_segments:
                 raise
-            # The heuristic split found some real answers; keeping it
-            # (with warnings) beats failing the whole script, and is
-            # far safer than an uncategorised blob grading as zeros.
-            warnings_out = [_warning(
-                "llm_fallback_segmentation",
-                None,
-                None,
-                "Some answers could not be separated reliably from "
-                "their headings, and the fallback method was "
-                "unavailable, so the first split was kept. Please "
-                "check each answer before finalising.",
-            )]
+            warnings_out = _fallback_warnings(
+                heuristic_segments, merged_labels, attempted, unavailable=True)
             warnings_out += extra_warnings or []
             warnings_out += _attempted_warnings(attempted, heuristic_segments)
             return heuristic_segments, _dedupe_warnings(warnings_out)
-        fallback_warnings = [_warning(
-            "llm_fallback_segmentation",
-            None,
-            None,
-            "The answers could not be separated reliably from their "
-            "headings, so a fallback method was used to split them. "
-            "Please check each answer before finalising.",
-        )]
-        # Guardrail warnings from the heuristic pass (merged heading,
-        # too-short discard) still stand even though the fallback produced
-        # the final split; attempted warnings are judged on that split.
+        segments = _repair_segments(raw_segments, merged_labels)
+        if not segments:
+            segments = raw_segments
+        # Prefer the heuristic split when the fallback covers no more
+        # attempted answers: slicing across forced keys is not progress.
+        if heuristic_segments:
+            def coverage(segs):
+                if attempted:
+                    return sum(1 for a in attempted if _label_found(a, segs))
+                return len([v for v in segs.values() if v.strip()])
+            if coverage(segments) <= coverage(heuristic_segments):
+                warnings_out = _fallback_warnings(
+                    heuristic_segments, merged_labels, attempted)
+                warnings_out += extra_warnings or []
+                warnings_out += _attempted_warnings(attempted, heuristic_segments)
+                return heuristic_segments, _dedupe_warnings(warnings_out)
+        fallback_warnings = _fallback_warnings(segments, merged_labels, attempted)
         fallback_warnings += extra_warnings or []
         fallback_warnings += _attempted_warnings(attempted, segments)
         return segments, _dedupe_warnings(fallback_warnings)
@@ -842,6 +1030,7 @@ def segment_answers_with_warnings(
     # Build segments between consecutive accepted markers.
     if accepted:
         segments: dict = {}
+        fragments: dict = {}
         for i, (_, answer_start, label) in enumerate(accepted):
             end = accepted[i + 1][0] if i + 1 < len(accepted) else len(raw_text)
             text = raw_text[answer_start:end].strip()
@@ -851,7 +1040,7 @@ def segment_answers_with_warnings(
             # but no longer silently.
             cleaned = _strip_segment_boilerplate(text) if text else ""
             if not cleaned:
-                if len(text) < 10:
+                if len(text) < 10 and label not in segments:
                     warnings.append(_warning(
                         "segment_too_short_discarded",
                         label,
@@ -862,17 +1051,37 @@ def segment_answers_with_warnings(
                         "before finalising.",
                     ))
                 continue
-            if label in segments:
-                segments[label] = f"{segments[label]}\n{cleaned}".strip()
-            else:
-                segments[label] = cleaned
+            fragments.setdefault(label, []).append(cleaned)
+        for label, parts in fragments.items():
+            substantial = [part for part in parts if len(part) >= 40]
+            # A header-only fragment ("QUESTION 1" captured from a page
+            # header) must not pollute or shadow the real answer fragment.
+            kept = substantial if substantial else parts
+            segments[label] = "\n".join(kept).strip()
+        warnings = [w for w in warnings if not (
+            w["code"] == "segment_too_short_discarded"
+            and segments.get(w["question"], "").strip())]
         if segments:
             # Post-validation: if heuristic segmentation missed too many
             # expected labels, fall back to the LLM which is more reliable
             # for messy handwritten scripts.
             if expected_index is not None and len(expected_index) > 1:
-                missing = [lbl for lbl in expected_index if lbl not in segments or not segments[lbl].strip()]
-                if len(missing) > len(expected_index) / 2:
+                # Choose-3-of-5 is normal: unattempted labels are not
+                # "missed". Judge against the attempted list when known;
+                # otherwise only fall back when almost nothing was found.
+                # Falling back on a good 2-3 answer split lets the LLM
+                # slice those answers across every forced rubric key.
+                if attempted:
+                    targets = [lbl for lbl in merged_labels
+                               if any(_parent(a) == _parent(lbl) for a in attempted)]
+                    missing = [lbl for lbl in targets
+                               if not segments.get(lbl, "").strip()]
+                    should_fallback = bool(targets) and len(missing) > len(targets) / 2
+                else:
+                    missing = [lbl for lbl in expected_index
+                               if not segments.get(lbl, "").strip()]
+                    should_fallback = len(segments) <= 1
+                if should_fallback:
                     print(f"[SEGMENT] Heuristic missed {len(missing)}/{len(expected_index)} labels, falling back to LLM")
                     heuristic_warnings = _merged_answer_warnings(
                         raw_text, markers, accepted, segments,
@@ -934,8 +1143,13 @@ def intelligent_segmentation_fallback(
                 "Return ONLY a JSON object whose keys are EXACTLY drawn from this "
                 f"list of question labels: {', '.join(expected_labels)}. "
                 "Each value is that question's answer, copied verbatim from the "
-                "script. If a listed question has no answer present, use an empty "
-                "string. Do not invent keys or merge answers."
+                "script, starting at its own heading (QUESTION 1A, (3B), 2. and "
+                "similar forms; sub-parts belong to their parent question). "
+                "Students often answer only some questions: if a listed question "
+                "has no heading and no separate answer present, use an empty "
+                "string. Never split one answer across several labels to fill "
+                "keys, never move text away from the heading it follows, and do "
+                "not invent keys or merge answers."
             )
         else:
             system = (
