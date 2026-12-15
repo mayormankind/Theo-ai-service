@@ -103,29 +103,26 @@ class MergedAnswerTests(unittest.TestCase):
         )
 
     def test_flagship_choose_three_of_five_with_merge(self):
-        # JF512419315 shape: attempted 1, 3, 4; Question 1 merged into 3.
-        # Heuristic misses 3 of 5 labels, so the existing LLM fallback runs;
-        # the guardrail warnings must survive it.
+        # JF512419315 shape: attempted 1, 3, 4; Question 1 heading embedded
+        # inside Question 3's paragraph. Deterministic embedded-heading
+        # split recovers it; no LLM fallback, no needs-review flags.
         text = (
             "NUMBERS OF THE ANSWERS in the order in which they have been written\n"
             "1, 3, 4\n"
-            "Question 3\n" + LONG + " Question 1 " + LONG + "\n"
+            "Question 3\n" + LONG + " QUESTION 1: " + LONG + "\n"
             "Question 4\n" + LONG
         )
         with mock.patch.object(
             seg, "intelligent_segmentation_fallback",
-            return_value={"3": LONG, "4": LONG},
+            side_effect=AssertionError("LLM must not run"),
         ):
             segments, warnings = segment_answers_with_warnings(
                 text, ["1", "2", "3", "4", "5"]
             )
-        self.assertIn("llm_fallback_segmentation", codes(warnings))
-        merged = find(warnings, "possible_merged_answer", "1")
-        self.assertEqual(len(merged), 1)
-        self.assertEqual(merged[0]["suspected_merged_into"], "3")
-        self.assertEqual(len(find(warnings, "attempted_no_segment", "1")), 1)
+        self.assertEqual(sorted(segments), ["1", "3", "4"])
+        self.assertEqual(warnings, [])
 
-    def test_rejected_strong_heading_inside_another_segment(self):
+    def test_duplicate_strong_heading_is_continuation_fragment(self):
         for heading in ("Question 1", "Answer 1", "No. 1"):
             with self.subTest(heading=heading):
                 text = (
@@ -137,11 +134,11 @@ class MergedAnswerTests(unittest.TestCase):
                 segments, warnings = segment_answers_with_warnings(
                     text, ["1", "2", "3"]
                 )
-                # Duplicate heading does not split or move text.
-                self.assertIn("Continuation of the first answer", segments["2"])
-                merged = find(warnings, "possible_merged_answer", "1")
-                self.assertEqual(len(merged), 1)
-                self.assertEqual(merged[0]["suspected_merged_into"], "2")
+                # Repeated strong heading is a continuation fragment: it
+                # appends to its own question instead of merging into Q2.
+                self.assertIn("Continuation of the first answer", segments["1"])
+                self.assertNotIn("Continuation of the first answer", segments["2"])
+                self.assertEqual(find(warnings, "possible_merged_answer", "1"), [])
 
     def test_midline_bare_number_only_when_expected_and_missing(self):
         text = (
@@ -271,6 +268,8 @@ class GuardrailWarningTests(unittest.TestCase):
         self.assertIn("much longer than the others", merged[0]["reason"])
 
     def test_llm_fallback_warning(self):
+        # Clean fallback split: no question is flagged. Only genuinely
+        # uncertain labels (attempted but empty/tiny/merged) are scoped.
         text = "An answer with no headings at all. " + LONG
         with mock.patch.object(
             seg, "intelligent_segmentation_fallback",
@@ -278,10 +277,7 @@ class GuardrailWarningTests(unittest.TestCase):
         ):
             segments, warnings = segment_answers_with_warnings(text, ["1", "2"])
         self.assertEqual(sorted(segments), ["1", "2"])
-        fallback = find(warnings, "llm_fallback_segmentation")
-        self.assertEqual(len(fallback), 1)
-        self.assertIsNone(fallback[0]["question"])
-        self.assertIsNone(fallback[0]["suspected_merged_into"])
+        self.assertEqual(find(warnings, "llm_fallback_segmentation"), [])
 
     def test_segment_answers_still_returns_bare_dict(self):
         text = "Question 1\n" + LONG + "\nQuestion 2\n" + LONG
