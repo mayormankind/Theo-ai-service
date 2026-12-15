@@ -21,6 +21,17 @@ client = (
 # removes the run-to-run drift that previously made batches non-deterministic.
 _LLM_SEED = 42
 
+
+class SegmentationError(RuntimeError):
+    """Segmentation could not produce usable, recognised answers.
+
+    Raised instead of returning an {"Uncategorized": whole_text} blob:
+    that shape matches no rubric label, so grading turned it into an
+    all-zero result that replaced the student's real score. Callers
+    must surface this as a retryable failure (HTTP 503), never grade
+    through it.
+    """
+
 # Phrases that are never part of a real student answer. If a segment starts
 # with any of these, the leading boilerplate is stripped so the embedding
 # model only sees the actual answer text.
@@ -787,10 +798,32 @@ def segment_answers_with_warnings(
 
     warnings: List[dict] = []
 
-    def llm_fallback(extra_warnings: Optional[List[dict]] = None) -> Tuple[dict, List[dict]]:
-        segments = intelligent_segmentation_fallback(
-            raw_text, merged_labels if merged_labels else expected_labels
-        )
+    def llm_fallback(
+        extra_warnings: Optional[List[dict]] = None,
+        heuristic_segments: Optional[dict] = None,
+    ) -> Tuple[dict, List[dict]]:
+        try:
+            segments = intelligent_segmentation_fallback(
+                raw_text, merged_labels if merged_labels else expected_labels
+            )
+        except SegmentationError:
+            if not heuristic_segments:
+                raise
+            # The heuristic split found some real answers; keeping it
+            # (with warnings) beats failing the whole script, and is
+            # far safer than an uncategorised blob grading as zeros.
+            warnings_out = [_warning(
+                "llm_fallback_segmentation",
+                None,
+                None,
+                "Some answers could not be separated reliably from "
+                "their headings, and the fallback method was "
+                "unavailable, so the first split was kept. Please "
+                "check each answer before finalising.",
+            )]
+            warnings_out += extra_warnings or []
+            warnings_out += _attempted_warnings(attempted, heuristic_segments)
+            return heuristic_segments, _dedupe_warnings(warnings_out)
         fallback_warnings = [_warning(
             "llm_fallback_segmentation",
             None,
@@ -846,7 +879,8 @@ def segment_answers_with_warnings(
                         expected_index, attempted,
                     ) + warnings
                     return llm_fallback(
-                        _apply_length_support(heuristic_warnings, segments)
+                        _apply_length_support(heuristic_warnings, segments),
+                        heuristic_segments=segments,
                     )
             warnings = (
                 _attempted_warnings(attempted, segments)
@@ -871,9 +905,11 @@ def segment_answers_with_warnings(
         )
     if len(stripped) > 20:
         return llm_fallback()
-    segments = {"Uncategorized": stripped}
-    return segments, _dedupe_warnings(
-        _attempted_warnings(attempted, segments) + warnings
+    # Too little text to be an answer and no markers: return no
+    # segments rather than an "Uncategorized" blob. Grading then
+    # reports answer_found=false honestly for a near-blank script.
+    return {}, _dedupe_warnings(
+        _attempted_warnings(attempted, {}) + warnings
     )
 
 
@@ -891,7 +927,7 @@ def intelligent_segmentation_fallback(
     """
     try:
         if client is None:
-            raise RuntimeError("OpenAI client unavailable")
+            raise SegmentationError("OpenAI client unavailable")
         if expected_labels:
             system = (
                 "You segment a university exam script into answers. "
@@ -919,13 +955,28 @@ def intelligent_segmentation_fallback(
             seed=_LLM_SEED,
         )
         data = json.loads(response.choices[0].message.content)
-        # Keep only non-empty string answers.
+        # Keep only non-empty string answers under recognised labels.
+        # "Uncategorized" is never a valid label, and when the rubric
+        # labels are known, invented keys are dropped rather than
+        # graded as answers to questions that do not exist.
+        expected = set(expected_labels or [])
         cleaned = {
             str(k): v.strip()
             for k, v in data.items()
-            if isinstance(v, str) and v.strip()
+            if isinstance(v, str)
+            and v.strip()
+            and str(k).strip().lower() != "uncategorized"
+            and (not expected or str(k) in expected)
         }
-        return cleaned or {"Uncategorized": raw_text.strip()}
+        if not cleaned:
+            raise SegmentationError(
+                "LLM segmentation returned no recognised answers"
+            )
+        return cleaned
+    except SegmentationError:
+        raise
     except Exception as e:
         print(f"Intelligent segmentation fallback failed: {e}")
-        return {"Uncategorized": raw_text.strip()}
+        raise SegmentationError(
+            f"Intelligent segmentation fallback failed: {e}"
+        ) from e

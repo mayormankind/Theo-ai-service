@@ -1,5 +1,5 @@
 # src/ai-service/app/main.py
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from dotenv import load_dotenv
 import os
@@ -9,7 +9,7 @@ load_dotenv()
 # Get port from environment or default to 8000
 port = int(os.getenv("PORT", 8000))
 from app.routes import ocr, similarity, grading, rubric_extraction
-from app.services.segmentation_service import segment_answers
+from app.services.segmentation_service import segment_answers, SegmentationError
 from app.models.request_models import SegmentRequest
 from app.routes.identity import router as identity_router
 
@@ -54,5 +54,12 @@ def segment_endpoint(req: SegmentRequest):
     Pass ``expected_labels`` (the rubric's question labels) to get rubric-aware
     segmentation, which is far more accurate and fully deterministic.
     """
-    segments = segment_answers(req.raw_text, expected_labels=req.expected_labels)
+    try:
+        segments = segment_answers(req.raw_text, expected_labels=req.expected_labels)
+    except SegmentationError as e:
+        # Never return an uncategorised blob as if it were answers.
+        raise HTTPException(
+            status_code=503,
+            detail=f"Segmentation unavailable: {e}",
+        )
     return segments

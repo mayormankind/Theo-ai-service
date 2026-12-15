@@ -15,6 +15,7 @@ from app.services.ocr_service import extract_text_hybrid
 from app.services.segmentation_service import (
     segment_answers_with_warnings,
     extract_attempted_labels,
+    SegmentationError,
 )
 from app.services.embedding_service import get_embeddings
 from app.services.embeddings import EmbeddingError
@@ -55,6 +56,48 @@ async def grade_endpoint(
             detail="Invalid rubric JSON format"
         )
 
+    # Refuse an ungradeable rubric instead of emitting silent zeros:
+    # a question with no points, a non-positive weight or no positive
+    # maximum can only score 0, which the frontend would persist over
+    # a real previous result.
+    if not isinstance(rubric_data, dict) or not rubric_data:
+        raise HTTPException(status_code=422, detail="Rubric is empty")
+    seen_labels = set()
+    for question_key, points in rubric_data.items():
+        label = normalize_question_label(str(question_key))
+        if not label or label in seen_labels:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Rubric question label '{question_key}' is unusable or duplicated",
+            )
+        seen_labels.add(label)
+        if not points:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Rubric question '{question_key}' has no marking points",
+            )
+        for item in points:
+            if not str(item.get('point', '')).strip():
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Rubric question '{question_key}' has an empty marking point",
+                )
+            weight = item.get('weight', 1.0)
+            if not isinstance(weight, (int, float)) or weight <= 0:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Rubric question '{question_key}' has a non-positive weight",
+                )
+        question_max = points[0].get(
+            'questionMaxScore',
+            sum(item.get('maxScore', 0) for item in points),
+        )
+        if not isinstance(question_max, (int, float)) or question_max <= 0:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Rubric question '{question_key}' has no positive maximum mark",
+            )
+
     # Use pre-extracted text if provided, 
     # otherwise run OCR on the file
     if extracted_text and extracted_text.strip():
@@ -87,9 +130,32 @@ async def grade_endpoint(
     # Passing the rubric's canonical labels makes segmentation deterministic and
     # stops answers from merging/fragmenting on unusual labelling styles.
     expected_labels = [normalize_question_label(k) for k in rubric_data.keys()]
-    segmented_answers, segmentation_warnings = segment_answers_with_warnings(
-        raw_text, expected_labels=expected_labels
-    )
+    try:
+        segmented_answers, segmentation_warnings = segment_answers_with_warnings(
+            raw_text, expected_labels=expected_labels
+        )
+    except SegmentationError as e:
+        # Retryable, and crucially not an all-zero grade: the frontend
+        # keeps any previous result when it sees this 503.
+        raise HTTPException(
+            status_code=503,
+            detail=f"Segmentation unavailable — script not graded: {e}",
+        )
+
+    # Defence in depth: substantial text with no recognised answer
+    # segment must never grade as all-zero, whatever the segmenter
+    # returned (including an "Uncategorized" blob from an old build).
+    recognised = {
+        normalize_question_label(k): v
+        for k, v in segmented_answers.items()
+        if normalize_question_label(k) in expected_labels
+        and isinstance(v, str) and v.strip()
+    }
+    if len(raw_text.strip()) >= 200 and not recognised:
+        raise HTTPException(
+            status_code=503,
+            detail="No answers could be matched to the rubric — script not graded",
+        )
 
     # Map canonical label -> (document_order, answer_text). Dict insertion order
     # from the segmenter is document order (top-to-bottom scan).
