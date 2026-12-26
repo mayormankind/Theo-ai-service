@@ -2,7 +2,7 @@
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException
 from typing import Optional, List
 import json
-import os
+import math
 import re
 from fastapi.concurrency import run_in_threadpool
 
@@ -20,9 +20,19 @@ from app.services.segmentation_service import (
 from app.services.embedding_service import get_embeddings
 from app.services.embeddings import EmbeddingError
 from app.services.scoring_service import calculate_similarity, calculate_final_score
-from app.utils.text_preprocessing import preprocess_text, extract_student_id, clean_ocr_output
+from app.services.provider import ProviderUnavailable
+from app.utils.text_preprocessing import extract_student_id, clean_ocr_output
+from app.utils.uploads import InvalidUpload, read_upload_capped, safe_filename, validate_document
 
 router = APIRouter()
+
+MAX_RUBRIC_JSON_CHARS = 500_000
+MAX_EXTRACTED_TEXT_CHARS = 200_000
+MAX_QUESTIONS = 50
+MAX_POINTS_PER_QUESTION = 50
+MAX_TOTAL_POINTS = 500
+MAX_QUESTION_KEY_CHARS = 64
+MAX_POINT_CHARS = 2_000
 
 _QUESTION_PREFIX_RE = re.compile(r'^(?:question\s*|q)', re.IGNORECASE)
 
@@ -48,6 +58,10 @@ async def grade_endpoint(
     """
     Single script grading pipeline.
     """
+    if len(rubric_str) > MAX_RUBRIC_JSON_CHARS:
+        raise HTTPException(status_code=413, detail="Rubric is too large")
+    if extracted_text is not None and len(extracted_text) > MAX_EXTRACTED_TEXT_CHARS:
+        raise HTTPException(status_code=413, detail="Extracted text is too large")
     try:
         rubric_data = json.loads(rubric_str)
     except Exception:
@@ -62,40 +76,73 @@ async def grade_endpoint(
     # a real previous result.
     if not isinstance(rubric_data, dict) or not rubric_data:
         raise HTTPException(status_code=422, detail="Rubric is empty")
+    if len(rubric_data) > MAX_QUESTIONS:
+        raise HTTPException(status_code=422, detail="Rubric has too many questions")
     seen_labels = set()
+    total_points = 0
     for question_key, points in rubric_data.items():
-        label = normalize_question_label(str(question_key))
+        if not isinstance(question_key, str) or len(question_key) > MAX_QUESTION_KEY_CHARS:
+            raise HTTPException(status_code=422, detail="Rubric question label is unusable")
+        label = normalize_question_label(question_key)
         if not label or label in seen_labels:
             raise HTTPException(
                 status_code=422,
-                detail=f"Rubric question label '{question_key}' is unusable or duplicated",
+                detail="Rubric question label is unusable or duplicated",
             )
         seen_labels.add(label)
-        if not points:
+        if not isinstance(points, list) or not points:
             raise HTTPException(
                 status_code=422,
-                detail=f"Rubric question '{question_key}' has no marking points",
+                detail="Rubric question has no marking points",
             )
+        if len(points) > MAX_POINTS_PER_QUESTION:
+            raise HTTPException(
+                status_code=422,
+                detail="Rubric question has too many marking points",
+            )
+        total_points += len(points)
+        if total_points > MAX_TOTAL_POINTS:
+            raise HTTPException(status_code=422, detail="Rubric has too many marking points")
         for item in points:
-            if not str(item.get('point', '')).strip():
+            if not isinstance(item, dict):
+                raise HTTPException(status_code=422, detail="Rubric marking point is invalid")
+            point_text = item.get('point', '')
+            if not isinstance(point_text, str) or not point_text.strip():
                 raise HTTPException(
                     status_code=422,
-                    detail=f"Rubric question '{question_key}' has an empty marking point",
+                    detail="Rubric question has an empty marking point",
+                )
+            if len(point_text) > MAX_POINT_CHARS:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Rubric marking point is too long",
                 )
             weight = item.get('weight', 1.0)
-            if not isinstance(weight, (int, float)) or weight <= 0:
+            if (isinstance(weight, bool) or not isinstance(weight, (int, float))
+                    or not math.isfinite(weight) or weight <= 0 or weight > 1000):
                 raise HTTPException(
                     status_code=422,
-                    detail=f"Rubric question '{question_key}' has a non-positive weight",
+                    detail="Rubric question has an invalid weight",
+                )
+            max_score = item.get('maxScore', 0)
+            if (isinstance(max_score, bool)
+                    or not isinstance(max_score, (int, float))
+                    or not math.isfinite(max_score) or max_score < 0 or max_score > 10000):
+                raise HTTPException(
+                    status_code=422,
+                    detail="Rubric question has an invalid maximum mark",
                 )
         question_max = points[0].get(
             'questionMaxScore',
             sum(item.get('maxScore', 0) for item in points),
         )
-        if not isinstance(question_max, (int, float)) or question_max <= 0:
+        if (isinstance(question_max, bool)
+                or not isinstance(question_max, (int, float))
+                or not math.isfinite(question_max)
+                or question_max <= 0 or question_max > 10000):
             raise HTTPException(
                 status_code=422,
-                detail=f"Rubric question '{question_key}' has no positive maximum mark",
+                detail="Rubric question has no positive maximum mark",
             )
 
     # Use pre-extracted text if provided, 
@@ -104,11 +151,16 @@ async def grade_endpoint(
         raw_text = clean_ocr_output(extracted_text.strip())
         student_id = extract_student_id(raw_text)
     elif file:
-        image_bytes = await file.read()
-        filename = file.filename or "image.jpg"
-        ocr_result = await run_in_threadpool(
-            extract_text_hybrid, image_bytes, filename
-        )
+        image_bytes = await read_upload_capped(file)
+        try:
+            kind = await run_in_threadpool(validate_document, image_bytes)
+            ocr_result = await run_in_threadpool(
+                extract_text_hybrid, image_bytes, safe_filename(kind)
+            )
+        except InvalidUpload as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except ProviderUnavailable:
+            raise HTTPException(status_code=503, detail="OCR provider unavailable")
         raw_text = clean_ocr_output(ocr_result.get("extracted_text", ""))
         student_id = extract_student_id(raw_text)
     else:
@@ -131,15 +183,15 @@ async def grade_endpoint(
     # stops answers from merging/fragmenting on unusual labelling styles.
     expected_labels = [normalize_question_label(k) for k in rubric_data.keys()]
     try:
-        segmented_answers, segmentation_warnings = segment_answers_with_warnings(
-            raw_text, expected_labels=expected_labels
+        segmented_answers, segmentation_warnings = await run_in_threadpool(
+            segment_answers_with_warnings, raw_text, expected_labels=expected_labels
         )
-    except SegmentationError as e:
+    except SegmentationError:
         # Retryable, and crucially not an all-zero grade: the frontend
         # keeps any previous result when it sees this 503.
         raise HTTPException(
             status_code=503,
-            detail=f"Segmentation unavailable — script not graded: {e}",
+            detail="Segmentation unavailable — script not graded",
         )
 
     # Defence in depth: substantial text with no recognised answer
@@ -267,10 +319,10 @@ async def grade_endpoint(
         try:
             student_emb = (await run_in_threadpool(get_embeddings, [clean_student_answer]))[0]
             rubric_embs = await run_in_threadpool(get_embeddings, rubric_texts)
-        except EmbeddingError as e:
+        except EmbeddingError:
             raise HTTPException(
                 status_code=503,
-                detail=f"Embedding provider unavailable — script not graded: {e}"
+                detail="Embedding provider unavailable — script not graded"
             )
 
         similarities = await run_in_threadpool(calculate_similarity, student_emb, rubric_embs)
@@ -280,10 +332,6 @@ async def grade_endpoint(
             question_max_score=question_max
         )
 
-        print(f"[GRADE] Q:{question} | "
-              f"max:{question_max} | "
-              f"sim:{[round(s,2) for s in similarities]} | "
-              f"score:{final_score}")
 
         # Determine matched, partial and missing concepts based on aligned thresholds
         matched = [rubric_points_raw[i] for i, s in

@@ -1,158 +1,167 @@
 # src/ai-service/app/services/embeddings.py
+"""Embeddings with a bounded, hashed, in-memory-only cache.
+
+The previous cache persisted raw student/rubric text as JSON keys on disk
+(embedding_cache.json). That is gone: cache keys are SHA-256 hashes of the
+model name plus text, entries expire after a TTL, the cache is size-bounded
+with LRU eviction, and nothing is written to disk.
+"""
+from __future__ import annotations
+
+import hashlib
+import logging
 import os
-import json
-import atexit
-import numpy as np
-from openai import OpenAI
+import threading
+import time
+from collections import OrderedDict
 from typing import List
 
+import numpy as np
+
+from app.services.provider import ProviderUnavailable, get_openai_client, log_provider_error
+
+logger = logging.getLogger("theograder.ai_service")
+
+EMBEDDING_MODEL = "text-embedding-3-small"
+EMBEDDING_DIMENSIONS = 1536
+# Cap input length to stay safely under the provider per-input limit.
+_MAX_EMBEDDING_CHARS = 6000
+_MAX_BATCH = 100
+
+
 class EmbeddingError(Exception):
-    """
-    Raised when the embedding provider fails.
+    """Embedding provider failure.
 
     Callers MUST treat this as "not gradeable" and flag the script for
     re-grading. It must never be swallowed into a zero-vector, because a
     zero-vector yields cosine similarity 0.0 and would silently score a
     student 0 for an infrastructure blip rather than a wrong answer.
+    The message is generic by design.
     """
-    pass
 
 
-# Initialize OpenAI client
-client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
-
-# --- Persistent file-backed embedding cache ---
-_CACHE_PATH = os.path.join(os.path.dirname(__file__), "..", "..", "embedding_cache.json")
-_CACHE_PATH = os.path.abspath(_CACHE_PATH)
-
-# Cap input length to stay safely under OpenAI's 8192-token per-input limit.
-# ~6000 chars ≈ 750–900 tokens for typical English text.
-_MAX_EMBEDDING_CHARS = 6000
-
-def _load_cache() -> dict:
-    if os.path.exists(_CACHE_PATH):
-        try:
-            with open(_CACHE_PATH, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except (json.JSONDecodeError, OSError):
-            pass
-    return {}
-
-def _save_cache(cache: dict) -> None:
+def _cache_max_entries() -> int:
     try:
-        with open(_CACHE_PATH, "w", encoding="utf-8") as f:
-            json.dump(cache, f)
-    except OSError as e:
-        print(f"[Embeddings] Warning: could not persist cache: {e}")
+        return max(0, min(int(os.getenv("EMBEDDING_CACHE_MAX_ENTRIES", "512")), 10000))
+    except ValueError:
+        return 512
 
-# Load once at module import; in-memory dict is the hot layer
-_embedding_cache: dict = _load_cache()
 
-# Flush to disk on clean shutdown
-atexit.register(_save_cache, _embedding_cache)
+def _cache_ttl_seconds() -> float:
+    try:
+        return max(0.0, min(float(os.getenv("EMBEDDING_CACHE_TTL_SECONDS", "3600")), 86400.0))
+    except ValueError:
+        return 3600.0
+
+
+def cache_key(text: str) -> str:
+    """Hash key: raw student/rubric text is never stored as a key."""
+    return hashlib.sha256(
+        (EMBEDDING_MODEL + "\x00" + text).encode("utf-8")
+    ).hexdigest()
+
+
+class _EmbeddingCache:
+    def __init__(self) -> None:
+        self._entries: "OrderedDict[str, tuple[float, List[float]]]" = OrderedDict()
+        self._lock = threading.Lock()
+
+    def get(self, key: str) -> List[float] | None:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            stored_at, vector = entry
+            if now - stored_at > _cache_ttl_seconds():
+                del self._entries[key]
+                return None
+            self._entries.move_to_end(key)
+            return list(vector)
+
+    def put(self, key: str, vector: List[float]) -> None:
+        limit = _cache_max_entries()
+        if limit == 0:
+            return
+        with self._lock:
+            self._entries[key] = (time.monotonic(), list(vector))
+            self._entries.move_to_end(key)
+            while len(self._entries) > limit:
+                self._entries.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def keys_for_tests(self) -> list[str]:
+        with self._lock:
+            return list(self._entries.keys())
+
+
+_cache = _EmbeddingCache()
 
 
 def get_embedding(text: str) -> List[float]:
-    """
-    Get embedding for a single text using OpenAI API.
+    return get_embeddings_batch([text])[0]
 
-    An empty/blank input legitimately returns a zero-vector (blank answer).
-    A provider failure raises EmbeddingError so the caller can flag the
-    script as ungraded instead of silently scoring it 0.
-    """
-    if not text or not text.strip():
-        return [0.0] * 1536  # text-embedding-3-small dimension
-    
-    # Check cache first
-    if text in _embedding_cache:
-        return _embedding_cache[text]
-    
-    try:
-        response = client.embeddings.create(
-            model="text-embedding-3-small",
-            input=text
-        )
-        embedding = response.data[0].embedding
-        
-        # Cache the result
-        _embedding_cache[text] = embedding
-        return embedding
-        
-    except Exception as e:
-        # Do NOT fall back to a zero-vector — that would score the student 0
-        # for an API failure. Surface the error so grading can be aborted.
-        print(f"OpenAI API error for embedding: {e}")
-        raise EmbeddingError(str(e)) from e
 
 def get_embeddings_batch(texts: List[str]) -> List[List[float]]:
-    """
-    Get embeddings for multiple texts using OpenAI batch API.
-
-    Blank inputs legitimately map to zero-vectors. A provider failure
-    raises EmbeddingError so the caller can flag the script as ungraded
-    instead of silently scoring it 0.
-    """
+    """Batch embeddings. Blank inputs map to zero-vectors; a provider
+    failure raises EmbeddingError so grading aborts instead of scoring 0."""
     if not texts:
         return []
-    
-    embeddings = []
-    uncached_texts = []
-    uncached_indices = []
-    
-    # Check cache first
+    if len(texts) > _MAX_BATCH:
+        raise EmbeddingError("Embedding batch too large")
+
+    embeddings: list = [None] * len(texts)
+    uncached_texts: list[str] = []
+    uncached_keys: list[str] = []
+    uncached_indices: list[int] = []
+
     for i, text in enumerate(texts):
         if not text or not text.strip():
-            embeddings.append([0.0] * 1536)
+            embeddings[i] = [0.0] * EMBEDDING_DIMENSIONS
+            continue
+        safe_text = text[:_MAX_EMBEDDING_CHARS]
+        key = cache_key(safe_text)
+        cached = _cache.get(key)
+        if cached is not None:
+            embeddings[i] = cached
         else:
-            safe_text = text[:_MAX_EMBEDDING_CHARS]
-            if safe_text in _embedding_cache:
-                embeddings.append(_embedding_cache[safe_text])
-            else:
-                uncached_texts.append(safe_text)
-                uncached_indices.append(i)
-                embeddings.append(None)  # Placeholder
-    
-    # Batch API call for uncached texts
+            uncached_texts.append(safe_text)
+            uncached_keys.append(key)
+            uncached_indices.append(i)
+
     if uncached_texts:
         try:
+            client = get_openai_client()
             response = client.embeddings.create(
-                model="text-embedding-3-small",
-                input=uncached_texts
+                model=EMBEDDING_MODEL, input=uncached_texts
             )
-            
-            # Update cache and results
-            for i, embedding_data in enumerate(response.data):
-                text = uncached_texts[i]
-                embedding = embedding_data.embedding
-                original_index = uncached_indices[i]
-                
-                _embedding_cache[text] = embedding
-                embeddings[original_index] = embedding
-                
-        except Exception as e:
-            # Do NOT fill with zero-vectors — that would silently score every
-            # answer in this batch 0 on an API failure. Abort so the caller
-            # can flag the script for re-grading.
-            print(f"OpenAI batch API error: {e}")
-            raise EmbeddingError(str(e)) from e
-    
+            if len(response.data) != len(uncached_texts):
+                raise EmbeddingError("Embedding provider unavailable")
+            for position, embedding_data in enumerate(response.data):
+                vector = list(embedding_data.embedding)
+                _cache.put(uncached_keys[position], vector)
+                embeddings[uncached_indices[position]] = vector
+        except EmbeddingError:
+            raise
+        except ProviderUnavailable:
+            raise EmbeddingError("Embedding provider unavailable") from None
+        except Exception as exc:
+            log_provider_error("embedding_provider_error", exc)
+            raise EmbeddingError("Embedding provider unavailable") from None
+
     return embeddings
 
+
 def cosine_similarity(a: List[float], b: List[float]) -> float:
-    """
-    Calculate cosine similarity between two vectors using numpy.
-    """
     if not a or not b or len(a) != len(b):
         return 0.0
-    
-    a_array = np.array(a)
-    b_array = np.array(b)
-    
-    # Handle zero vectors
+    a_array = np.array(a, dtype=float)
+    b_array = np.array(b, dtype=float)
     a_norm = np.linalg.norm(a_array)
     b_norm = np.linalg.norm(b_array)
-    
     if a_norm == 0 or b_norm == 0:
         return 0.0
-    
-    return np.dot(a_array, b_array) / (a_norm * b_norm)
+    return float(np.dot(a_array, b_array) / (a_norm * b_norm))

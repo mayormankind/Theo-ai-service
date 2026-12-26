@@ -2,7 +2,7 @@
 
 FastAPI service for the OCR, answer segmentation, semantic scoring and rubric-extraction pipeline behind [TheoGrader](https://github.com/mayormankind/Theograder).
 
-Handwritten scripts enter as scanned images or multi-page PDFs. The service returns rubric-aligned per-question scores, concept evidence, confidence values and segmentation warnings for lecturer review. It is stateless apart from a small on-disk embedding cache; the Next.js web app owns authentication, persistence, review state and final results.
+Handwritten scripts enter as scanned images or multi-page PDFs. The service returns rubric-aligned per-question scores, concept evidence, confidence values and segmentation warnings for lecturer review. It is stateless apart from a small bounded in-memory embedding cache (hashed keys, nothing persisted); the Next.js web app owns authentication, persistence, review state and final results.
 
 **Web app:** [theograder.vercel.app](https://theograder.vercel.app)  
 **Frontend repository:** [mayormankind/Theograder](https://github.com/mayormankind/Theograder)
@@ -124,29 +124,30 @@ The frontend adds a second layer of protection before persistence: it rejects Un
 
 The wider TheoGrader pilot used five real FUTA scripts and reported MAE 4.05 marks on 20-mark questions, 79.75% agreement/accuracy against lecturer marks, mean signed error +2.77 and average similarity 64.42%. That is a small feasibility result, not proof that the service is ready for unsupervised high-stakes grading.
 
-Current limits include English theoretical answers, handwriting and scan quality, unclear headings, page-order problems, calculations and diagrams. Upload compression happens neither in this service nor in the frontend yet; files are processed as uploaded, subject to the frontend's 20 MB limit.
+Current limits include English theoretical answers, handwriting and scan quality, unclear headings, page-order problems, calculations and diagrams. Upload compression happens neither in this service nor in the frontend yet; files are processed as uploaded, subject to this service's 20 MB file cap, 30-page PDF cap and image dimension caps.
 
 ## API endpoints
 
 | Method | Path | Input | Purpose |
 |---|---|---|---|
-| `GET` | `/` | — | Service information |
+| `GET` | `/` | — | Minimal health response |
 | `GET`, `HEAD` | `/health` | — | Render health check. This does not prove OpenAI access. |
 | `POST` | `/ocr` | Multipart `file` | Transcribe an image or PDF |
-| `POST` | `/ocr-from-url` | JSON `{url}` | Download and OCR a remote file |
 | `POST` | `/segment` | JSON `{raw_text, expected_labels?}` | Split OCR text into labelled answers with warnings |
 | `POST` | `/grade` | Form `rubric_str` plus `file` or `extracted_text` | Run segmentation and semantic grading |
 | `POST` | `/similarity` | JSON `{student_answer, rubric[]}` | Standalone similarity check |
 | `POST` | `/extract/from-document` | Multipart `file` | Parse a marking scheme into structured rubric JSON |
 | `POST` | `/extract/from-text` | Form `text` | Parse pasted marking-scheme text |
-| `GET` | `/extract/health` | — | Rubric-extraction health |
-| `POST` | `/extract-identity` | JSON `{url}` | OCR the first page and parse a matric number |
+| `POST` | `/extract-identity` | Multipart `file` | OCR the first page and parse a matric number |
 
-Interactive Swagger documentation is available at `/docs` when the service is running.
+Every `POST` endpoint above requires the shared-secret header described under
+[Security and coordinated rollout](#security-and-coordinated-rollout). Only the
+minimal `/` and `/health` responses are unauthenticated. Interactive docs and
+OpenAPI are disabled unless `ENABLE_API_DOCS=1` is set outside production.
 
 ### Grading response shape
 
-Field names below are illustrative of the current response model; use `/docs` or `app/models/response_models.py` as the exact contract.
+Field names below are illustrative of the current response model; use `app/models/response_models.py` as the exact contract.
 
 ```json
 {
@@ -179,9 +180,9 @@ Retryable provider or segmentation failures return an error response rather than
 |---|---|
 | Runtime | Python 3.11, FastAPI, Uvicorn |
 | OCR | GPT-4o-mini Vision, `pdf2image` and Poppler for PDF rendering |
-| Embeddings | `text-embedding-3-small`, NumPy cosine similarity, JSON disk cache |
+| Embeddings | `text-embedding-3-small`, NumPy cosine similarity, bounded hashed in-memory cache |
 | LLM fallback and extraction | `gpt-4o-mini` |
-| Image handling | Pillow, OpenCV headless |
+| Image handling | Pillow (magic-byte sniffing, dimension caps) |
 | Deployment | Docker on Render |
 
 ## Getting started
@@ -199,13 +200,15 @@ python -m venv venv
 # Windows: venv\Scripts\activate
 # macOS/Linux: source venv/bin/activate
 
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 ```
 
 Create `.env` in the repository root:
 
 ```env
-OPENAI_API_KEY="replace-with-your-dedicated-theograder-key"
+ENVIRONMENT=development
+OPENAI_API_KEY=
+AI_SERVICE_SHARED_SECRET=
 PORT=8000
 ```
 
@@ -217,20 +220,20 @@ Run the service:
 uvicorn app.main:app --reload --port 8000
 ```
 
-Open [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs) for Swagger UI or [http://127.0.0.1:8000/health](http://127.0.0.1:8000/health) for the health endpoint. A healthy response only proves the web service is up; it does not test the OpenAI key, quota or model access.
+Open [http://127.0.0.1:8000/health](http://127.0.0.1:8000/health) for the health endpoint. Local Swagger UI needs `ENABLE_API_DOCS=1` with `ENVIRONMENT=development`, then `/docs`. A healthy response only proves the web service is up; it does not test the OpenAI key, quota or model access.
 
 ### Docker
 
 ```bash
 docker build -t theo-ai-service .
-docker run --rm -p 8000:8000 -e OPENAI_API_KEY="..." theo-ai-service
+docker run --rm -p 127.0.0.1:8000:8000 --env-file .env theo-ai-service theo-ai-service
 ```
 
 Or use `docker compose up` with the environment configured as described in `docker-compose.yml`.
 
 ## Tests
 
-Segmentation guardrail and merged-answer tests live in `tests/`:
+Segmentation guardrail, merged-answer and security-blocker tests live in `tests/` (provider calls are mocked; no live OpenAI calls):
 
 ```bash
 python -m unittest discover -s tests -v
@@ -245,9 +248,9 @@ When changing segmentation or scoring, also run a one-script canary through the 
 `render.yaml` defines a Docker web service named `ai-service` with:
 
 - Health check path: `/health`
-- `autoDeploy: true`
+- `autoDeploy: false` until the coordinated rollout below is complete
 - `PORT=8000`
-- `OPENAI_API_KEY` supplied through the Render dashboard with `sync: false`
+- `OPENAI_API_KEY` and `AI_SERVICE_SHARED_SECRET` supplied through the Render dashboard with `sync: false` (never committed)
 
 Deployment checklist:
 
@@ -260,12 +263,70 @@ Deployment checklist:
 
 Render free-tier services can spin down after inactivity, so the first request after idle time may be slow. The frontend AI client retries transient failures, but a revoked key, exhausted quota or missing model access will keep failing until the provider configuration is fixed.
 
+## Security and coordinated rollout
+
+This service is **server-to-server only**. The TheoGrader Next.js server is
+the sole caller; browsers must never call it directly and must never see the
+shared secret.
+
+- Every non-health endpoint requires header `x-theograder-ai-secret`
+  matching `AI_SERVICE_SHARED_SECRET` (minimum 32 characters, constant-time
+  comparison). In production a missing/short secret fails closed with 503;
+  a wrong secret gets 401. Local development may omit it only with
+  `ENVIRONMENT=development`.
+- No CORS by default. Setting `FRONTEND_ORIGIN` to one exact HTTPS origin
+  enables CORS for that origin only, without credentials.
+- No endpoint fetches a caller-supplied URL. `POST /ocr-from-url` was
+  removed and `POST /extract-identity` now takes a multipart `file`
+  instead of JSON `{url}` (and no longer returns a `raw_text` excerpt).
+  Callers send bytes they already hold, so private/loopback/metadata
+  addresses and redirect chains are unreachable through this service.
+- Uploads are capped (20 MB file / 21 MB request by default), sniffed by
+  magic bytes (PDF/JPEG/PNG/WebP), PDFs are limited to 30 pages and images
+  to 10000 px per side / 40 megapixels. Text, rubric, question, batch and
+  label counts are bounded; per-IP and global rate limits, a concurrency
+  semaphore and a request timeout apply. Tune with the env vars in
+  `app/security.py` if a legitimate batch hits them.
+- Errors are generic and logs never contain student text, rubric text,
+  model output, provider messages or tracebacks. The embedding cache is
+  in-memory only, keyed by SHA-256 hashes, size-bounded with a TTL.
+- Untrusted document/script text is delimited in prompts and the model is
+  told to treat it as data, never instructions. This reduces prompt
+  injection risk; it does not make model output trustworthy, so lecturer
+  review remains the control for scores.
+
+### Rollout checklist (do not merge/deploy one side alone)
+
+1. Generate **separate** random secrets (32+ characters) for Preview and
+   Production. Never reuse one value across scopes or commit it.
+2. Render (each service/scope): set `ENVIRONMENT=production`,
+   `OPENAI_API_KEY`, and that scope's `AI_SERVICE_SHARED_SECRET` in the
+   dashboard. Leave `FRONTEND_ORIGIN` unset unless browser CORS is truly
+   required. Keep `autoDeploy` off until step 5.
+3. OpenAI: use a dedicated TheoGrader project/key with a hard monthly
+   budget cap and usage alerts configured in the OpenAI dashboard, and
+   confirm the key can access only the models this service needs.
+4. Frontend (matching Vercel scope): set server-side
+   `AI_SERVICE_SHARED_SECRET` to the same value as Render for that scope
+   (never `NEXT_PUBLIC_*`), send `x-theograder-ai-secret` on **every** AI
+   service call (`/ocr`, `/segment`, `/grade`, `/similarity`,
+   `/extract/from-document`, `/extract/from-text`, `/extract-identity`),
+   change identity extraction to multipart `file` upload, and remove any
+   `/ocr-from-url` or AI-service-URL disclosure to browsers.
+5. Deploy the frontend change and this service together per scope
+   (Preview first), verify `/health`, then run one synthetic canary script
+   end to end. Confirm unauthenticated calls return 401.
+6. Only then re-enable Render `autoDeploy` if desired, and watch OpenAI
+   usage/alerts and Render logs (status codes only) for the first batch.
+
+
 ## Project layout
 
 ```text
 Theo-ai-service/
 ├── app/
-│   ├── main.py                    # FastAPI app, CORS, health and segment routes
+│   ├── main.py                    # FastAPI app, health and segment routes
+│   ├── security.py                # Shared-secret auth, rate/concurrency/timeout caps
 │   ├── config/
 │   │   └── constants.py           # Similarity thresholds
 │   ├── models/
@@ -290,9 +351,10 @@ Theo-ai-service/
 │   └── test_segmentation_merged_answers.py
 ├── Dockerfile
 ├── docker-compose.yml
-├── embedding_cache.json
 ├── render.yaml
-├── requirements.txt
+├── requirements.txt               # Direct dependencies, pinned
+├── requirements.lock              # Full pinned set installed by Docker
+├── requirements-dev.txt           # + test client
 └── start.sh
 ```
 

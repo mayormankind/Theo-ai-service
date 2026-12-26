@@ -1,49 +1,41 @@
 # src/ai-service/app/routes/ocr.py
-from fastapi import APIRouter, UploadFile, File, HTTPException
-from pydantic import BaseModel
-from typing import Optional
-import httpx
-from app.services.ocr_service import extract_text_hybrid
+"""OCR upload endpoint.
 
+The former POST /ocr-from-url endpoint was removed: accepting a caller-
+supplied URL made this service an SSRF oracle (private/loopback/metadata
+addresses, redirects, unbounded downloads). Callers send the file bytes
+they already hold as multipart form data instead. No endpoint in this
+service fetches a caller-supplied URL.
+"""
+import logging
+
+from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
+
+from app.services.ocr_service import extract_text_hybrid
+from app.services.provider import ProviderUnavailable
+from app.utils.uploads import InvalidUpload, read_upload_capped, safe_filename, validate_document
+
+logger = logging.getLogger("theograder.ai_service")
 router = APIRouter()
 
-class OcrFromUrlRequest(BaseModel):
-    url: str
 
 @router.post("/ocr")
 async def ocr_endpoint(file: UploadFile = File(...)):
-    """
-    Accepts an image or PDF file upload and returns the extracted raw text using a Hybrid OCR Pipeline (Tesseract with GPT-4 Vision fallback).
-    """
+    """Accepts an image or PDF upload and returns extracted raw text."""
+    contents = await read_upload_capped(file)
     try:
-        contents = await file.read()
-        filename = file.filename or "image.jpg"
-        result = extract_text_hybrid(contents, filename)
-        return result
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"OCR processing failed: {str(e)}")
-
-@router.post("/ocr-from-url")
-async def ocr_from_url_endpoint(payload: OcrFromUrlRequest):
-    """
-    Accepts a file URL, downloads the file, and returns the extracted text using the Hybrid OCR Pipeline.
-    """
+        kind = await run_in_threadpool(validate_document, contents)
+    except InvalidUpload as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     try:
-        file_url = payload.url
-        
-        # Download file from URL
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            response = await client.get(file_url)
-            response.raise_for_status()
-            contents = response.content
-        
-        # Extract filename from URL or use default
-        filename = file_url.split("/")[-1] or "downloaded_file"
-        
-        # Run OCR pipeline on downloaded bytes
-        result = extract_text_hybrid(contents, filename)
-        return result
-    except httpx.HTTPError as e:
-        raise HTTPException(status_code=400, detail=f"Failed to download file from URL: {str(e)}")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"OCR processing failed: {str(e)}")
+        return await run_in_threadpool(
+            extract_text_hybrid, contents, safe_filename(kind)
+        )
+    except ProviderUnavailable:
+        raise HTTPException(status_code=503, detail="OCR provider unavailable")
+    except InvalidUpload as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        logger.error("ocr_failed type=%s", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="OCR processing failed")

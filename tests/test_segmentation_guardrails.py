@@ -291,14 +291,17 @@ class UncategorizedWipeTests(unittest.TestCase):
     which graded every question 0 and replaced the previous result."""
 
     def test_fallback_raises_when_client_unavailable(self):
-        with mock.patch.object(seg, "client", None):
+        from app.services.provider import ProviderUnavailable
+        with mock.patch.object(
+            seg, "get_openai_client", side_effect=ProviderUnavailable("down")
+        ):
             with self.assertRaises(SegmentationError):
                 intelligent_segmentation_fallback(LONG, ["1", "2"])
 
     def test_fallback_raises_on_provider_error(self):
         broken = mock.Mock()
         broken.chat.completions.create.side_effect = RuntimeError("down")
-        with mock.patch.object(seg, "client", broken):
+        with mock.patch.object(seg, "get_openai_client", return_value=broken):
             with self.assertRaises(SegmentationError):
                 intelligent_segmentation_fallback(LONG, ["1", "2"])
 
@@ -313,7 +316,7 @@ class UncategorizedWipeTests(unittest.TestCase):
 
     def test_fallback_rejects_uncategorized_only(self):
         client = self._client_returning('{"Uncategorized": "whole script"}')
-        with mock.patch.object(seg, "client", client):
+        with mock.patch.object(seg, "get_openai_client", return_value=client):
             with self.assertRaises(SegmentationError):
                 intelligent_segmentation_fallback(LONG, ["1", "2"])
 
@@ -321,7 +324,7 @@ class UncategorizedWipeTests(unittest.TestCase):
         client = self._client_returning(
             '{"1": "real answer", "9": "invented", "Uncategorized": "blob"}'
         )
-        with mock.patch.object(seg, "client", client):
+        with mock.patch.object(seg, "get_openai_client", return_value=client):
             result = intelligent_segmentation_fallback(LONG, ["1", "2"])
         self.assertEqual(result, {"1": "real answer"})
 

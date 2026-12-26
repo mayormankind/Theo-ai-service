@@ -1,0 +1,14 @@
+# Strict build context: only app/ and requirements.lock are copied in the
+# Dockerfile, and everything else is excluded from the context entirely so
+# local secrets/caches can never be baked into an image layer.
+*
+!app
+!app/**
+!requirements.lock
+**/__pycache__
+**/*.pyc
+.env
+.env.*
+*.key
+*.pem
+embedding_cache.json

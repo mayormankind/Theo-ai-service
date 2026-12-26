@@ -3,11 +3,25 @@ services:
     name: ai-service
     env: docker
     plan: free
-
+    # Coordinated rollout: this service now requires the shared secret on
+    # every non-health route, so it must not auto-deploy ahead of the
+    # frontend change that sends it. Re-enable only after the rollout
+    # checklist in README.md is complete.
+    autoDeploy: false
     envVars:
       - key: PORT
-        value: 8000       
+        value: 8000
+      - key: ENVIRONMENT
+        value: production
+      # Set in the Render dashboard only. Use a different secret value for
+      # Preview vs Production, matching the frontend's server-side env for
+      # the same scope. Never commit a real value here.
       - key: OPENAI_API_KEY
         sync: false
+      - key: AI_SERVICE_SHARED_SECRET
+        sync: false
+      # Optional: one exact HTTPS origin if browser CORS is ever required.
+      # Leave unset for server-to-server only (the expected setup).
+      - key: FRONTEND_ORIGIN
+        sync: false
     healthCheckPath: /health
-    autoDeploy: true
