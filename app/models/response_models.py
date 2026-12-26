@@ -1,15 +1,36 @@
 # src/ai-service/app/models/response_models.py
 from pydantic import BaseModel
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 class SegmentationWarning(BaseModel):
     """A segmentation guardrail flag for lecturer review. Warnings never
     change a score; they say an answer may have been merged, missed, or
-    discarded and the script should be checked before finalising."""
+    discarded and the script should be checked before finalising.
+
+    ``occurrence`` (additive, older consumers ignore it) is the 1-based
+    position of a repeated unnumbered heading in document order, so
+    every excess QUESTION/QTN/ANSWER heading carries its own warning:
+    ``unlabeled_heading_inferred`` when it was assigned a question by
+    document order, ``unlabeled_heading_unassigned`` (question=None,
+    whole-script needs-review) when no question remained for it."""
     code: str
     question: Optional[str] = None
     suspected_merged_into: Optional[str] = None
     reason: str
+    occurrence: Optional[int] = None
+
+class SegmentResponse(BaseModel):
+    """Opt-in /segment shape (``include_warnings: true``).
+
+    The default /segment response remains the bare ``{label: answer}``
+    dict existing consumers parse. With warnings requested, the same
+    segments are returned under ``segments`` together with every
+    segmentation warning and a top-level ``needs_review`` that is True
+    whenever the warning list is non-empty, so a caller cannot persist
+    a clean result over an unassigned/excess heading."""
+    segments: Dict[str, str]
+    segmentation_warnings: List[SegmentationWarning] = []
+    needs_review: bool = False
 
 class QuestionResult(BaseModel):
     question: str

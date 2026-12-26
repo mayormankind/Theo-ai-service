@@ -87,7 +87,13 @@ def _apply_rlimits() -> None:
 
 
 class WorkerError(Exception):
-    pass
+    """Caller-safe worker refusal. ``retryable`` marks resource
+    failures (memory/CPU) the parent maps to 503; the message itself
+    must stay on the parent's allowlist either way."""
+
+    def __init__(self, message: str, *, retryable: bool = False):
+        super().__init__(message)
+        self.retryable = retryable
 
 
 def _pdf_reader(data: bytes):
@@ -497,10 +503,24 @@ def main() -> int:
         result = op(data, args)
         sys.stdout.write(json.dumps({"ok": True, "result": result}))
     except WorkerError as exc:
-        sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}))
+        sys.stdout.write(json.dumps({
+            "ok": False, "error": str(exc),
+            "retryable": bool(getattr(exc, "retryable", False)),
+        }))
     except MemoryError:
-        sys.stdout.write(json.dumps(
-            {"ok": False, "error": "Could not read the file."}))
+        # Resource failure under the rlimits: retryable 503 upstream,
+        # never a 400 verdict on the upload.
+        sys.stdout.write(json.dumps({
+            "ok": False, "error": "Could not read the file.",
+            "retryable": True,
+        }))
+    except Exception:
+        # Unexpected worker bug: generic retryable reply with no raw
+        # exception/document text, instead of a crash with no reply.
+        sys.stdout.write(json.dumps({
+            "ok": False, "error": "Could not read the file.",
+            "retryable": True,
+        }))
     return 0
 
 

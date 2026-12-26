@@ -659,20 +659,29 @@ def _numeric_key(label: str) -> int:
 # it. Each warning is {code, question, suspected_merged_into, reason} with a
 # plain-language reason.
 
-def _warning(code, question, suspected_merged_into, reason) -> dict:
-    return {
+def _warning(code, question, suspected_merged_into, reason,
+             occurrence=None) -> dict:
+    warning = {
         "code": code,
         "question": question,
         "suspected_merged_into": suspected_merged_into,
         "reason": reason,
     }
+    # Additive field: distinguishes repeated headings (the 1st, 2nd, ...
+    # unnumbered QUESTION/QTN/ANSWER heading in document order) so every
+    # excess heading keeps its own warning instead of de-duplicating
+    # into one. Older consumers ignore it.
+    if occurrence is not None:
+        warning["occurrence"] = occurrence
+    return warning
 
 
 def _dedupe_warnings(warnings: List[dict]) -> List[dict]:
     seen = set()
     unique = []
     for w in warnings:
-        key = (w["code"], w["question"], w["suspected_merged_into"])
+        key = (w["code"], w["question"], w["suspected_merged_into"],
+               w.get("occurrence"))
         if key not in seen:
             seen.add(key)
             unique.append(w)
@@ -1113,27 +1122,57 @@ def segment_answers_with_warnings(
     # The inference is a guess, so each inferred label is flagged
     # needs-review: segmentation/scores are unchanged, but a lecturer
     # must confirm the answer really belongs to that question.
+    # EVERY bare heading gets its own warning (occurrence = its 1-based
+    # position among bare headings): a heading with no unmatched label
+    # left -- excess headings after every question is already labelled,
+    # or any bare heading when no expected labels were supplied -- is
+    # unassigned, never silently merged into the previous answer or
+    # dropped. Its text stays where it is (warnings never move text);
+    # the warning is what stops the result being finalised clean.
     inferred_warnings: List[dict] = []
-    if unlabeled and expected_index is not None:
-        unmatched = [lbl for lbl in merged_labels if lbl not in used]
-        for idx, (line_start, answer_start) in enumerate(unlabeled):
-            if idx >= len(unmatched):
-                break
+    unmatched = (
+        [lbl for lbl in merged_labels if lbl not in used]
+        if expected_index is not None else []
+    )
+    unassigned_total = 0
+    unassigned_listed = 0
+    for idx, (line_start, answer_start) in enumerate(unlabeled):
+        occurrence = idx + 1
+        if idx < len(unmatched):
             mapped = unmatched[idx]
-            if mapped in used:
+            if mapped not in used:
+                used.add(mapped)
+                accepted.append((line_start, answer_start, mapped))
+                inferred_warnings.append(_warning(
+                    "unlabeled_heading_inferred", mapped, None,
+                    f"Unnumbered heading {occurrence} (QUESTION/QTN/"
+                    f"ANSWER with no number) was assigned to question "
+                    f"{mapped} by document order; please check it "
+                    "really is that question before finalising.",
+                    occurrence=occurrence))
                 continue
-            used.add(mapped)
-            accepted.append((line_start, answer_start, mapped))
+        unassigned_total += 1
+        if unassigned_listed < _MAX_WARNINGS:
+            unassigned_listed += 1
             inferred_warnings.append(_warning(
-                "unlabeled_heading_inferred", mapped, None,
-                f"An unnumbered QUESTION heading was assigned to "
-                f"question {mapped} by document order; please check "
-                "it really is that question before finalising."))
-    elif unlabeled:
+                "unlabeled_heading_unassigned", None, None,
+                f"Unnumbered heading {occurrence} (QUESTION/QTN/"
+                "ANSWER with no number) could not be matched to any "
+                "remaining question, so the text under it was not "
+                "separated as its own answer and may be merged into "
+                "another answer. Please check the script before "
+                "finalising.",
+                occurrence=occurrence))
+    if unassigned_total > unassigned_listed:
+        # Per-heading warnings are capped for response size; the excess
+        # is still counted and flagged, never silently truncated.
         inferred_warnings.append(_warning(
-            "unlabeled_heading_inferred", None, None,
-            "An unnumbered QUESTION heading could not be matched to "
-            "a question; please check the script before finalising."))
+            "unlabeled_heading_unassigned", None, None,
+            f"{unassigned_total} unnumbered headings could not be "
+            "matched to a question (only the first "
+            f"{unassigned_listed} are listed individually). Please "
+            "check the script before finalising.",
+            occurrence=0))
 
     # Inferred headings were appended after the labelled ones; segment
     # boundaries only make sense in document order.

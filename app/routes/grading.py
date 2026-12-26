@@ -37,6 +37,43 @@ MAX_POINT_CHARS = 2_000
 
 _QUESTION_PREFIX_RE = re.compile(r'^(?:question[ \t]{0,8}|q)', re.IGNORECASE)
 
+# OCR warning allowlist. Only codes this service itself emits (see
+# ocr_service) may pass through /grade, and the reason is always the
+# canonical server text for the code/page -- never caller-supplied or
+# provider/child text echoed back. A caller with its own local OCR
+# warnings merges them itself; this endpoint does not launder
+# arbitrary warning text into a persisted grade response.
+_OCR_WARNING_REASONS = {
+    "ocr_page_failed": (
+        "OCR failed for {where}; that page was not transcribed and "
+        "any answer on it is ungraded."),
+    "ocr_page_truncated": (
+        "OCR output for {where} was truncated; part of the page may "
+        "be missing from the transcript."),
+    "ocr_page_incomplete": (
+        "OCR output for {where} was incomplete; the provider did not "
+        "finish the page and part of it may be missing or refused."),
+    "ocr_low_quality": (
+        "OCR quality was flagged for lecturer review ({where}); the "
+        "transcript may not faithfully represent the script."),
+    "ocr_text_truncated": (
+        "The OCR transcript exceeded the processing limit and was "
+        "truncated; later answers may be missing."),
+}
+
+
+def _canonical_ocr_warning(code, page):
+    """Allowlisted {code, page, reason} or None for an unknown code."""
+    template = _OCR_WARNING_REASONS.get(code)
+    if template is None:
+        return None
+    clean_page = (
+        page if isinstance(page, int) and not isinstance(page, bool)
+        and 0 < page <= 1000 else None)
+    where = f"page {clean_page}" if clean_page else "at least one page"
+    return {"code": code, "page": clean_page,
+            "reason": template.format(where=where)}
+
 def normalize_question_label(s: str) -> str:
     """
     Normalise a question label to a bare digit string for matching.
@@ -170,22 +207,18 @@ async def grade_endpoint(
             raise HTTPException(status_code=422,
                                 detail="Invalid OCR warnings")
         for warning in supplied:
-            if (not isinstance(warning, dict)
-                    or not isinstance(warning.get("code"), str)
-                    or not re.fullmatch(r"[a-z0-9_]{1,64}",
-                                        warning["code"])
-                    or not isinstance(warning.get("reason"), str)
-                    or not warning["reason"].strip()):
+            if not isinstance(warning, dict):
                 raise HTTPException(status_code=422,
                                     detail="Invalid OCR warnings")
-            page = warning.get("page")
-            ocr_warnings.append({
-                "code": warning["code"],
-                "page": page if isinstance(page, int)
-                and not isinstance(page, bool) and 0 < page <= 1000
-                else None,
-                "reason": warning["reason"][:500],
-            })
+            # Allowlist only: an unknown code is malformed input
+            # (422, never silently dropped), and the supplied reason
+            # is discarded in favour of the canonical server text.
+            canonical = _canonical_ocr_warning(
+                warning.get("code"), warning.get("page"))
+            if canonical is None:
+                raise HTTPException(status_code=422,
+                                    detail="Invalid OCR warnings")
+            ocr_warnings.append(canonical)
     # Use pre-extracted text if provided,
     # otherwise run OCR on the file
     if extracted_text and extracted_text.strip():
@@ -220,16 +253,14 @@ async def grade_endpoint(
         except ProviderUnavailable:
             raise HTTPException(status_code=503, detail="OCR provider unavailable")
         for warning in ocr_result.get("warnings") or []:
-            if (isinstance(warning, dict)
-                    and isinstance(warning.get("code"), str)
-                    and isinstance(warning.get("reason"), str)):
-                page = warning.get("page")
-                ocr_warnings.append({
-                    "code": warning["code"][:64],
-                    "page": page if isinstance(page, int)
-                    and not isinstance(page, bool) else None,
-                    "reason": warning["reason"][:500],
-                })
+            # Same allowlist as supplied warnings: internal OCR
+            # warnings are re-canonicalised so no raw child/provider
+            # text can ride into the grade response.
+            if isinstance(warning, dict):
+                canonical = _canonical_ocr_warning(
+                    warning.get("code"), warning.get("page"))
+                if canonical is not None:
+                    ocr_warnings.append(canonical)
         if (ocr_result.get("needs_review") or ocr_result.get("truncated")
                 or ocr_result.get("warnings")) and not ocr_warnings:
             ocr_warnings.append({

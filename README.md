@@ -82,6 +82,7 @@ Current safeguards include:
 - Preventing the LLM fallback from slicing a smaller number of attempted answers across unattempted rubric labels.
 - Repairing LLM output deterministically when it still contains recognisable embedded headings or misplaced fragments.
 - Returning scoped `needs_review` warnings only for uncertain labels, with reasons the frontend can show in plain language.
+- Warning on every unnumbered heading individually: inferred assignments and each excess/unassigned heading (`unlabeled_heading_unassigned`) are flagged, never silently merged or dropped.
 - Raising `SegmentationError` instead of returning an `Uncategorized` blob when no usable answers can be separated. The frontend treats this as retryable and preserves any previous result.
 
 Segmentation warnings flag uncertainty; they do not by themselves move text, force an answer to count or change a score.
@@ -133,7 +134,7 @@ Current limits include English theoretical answers, handwriting and scan quality
 | `GET` | `/` | — | Minimal health response |
 | `GET`, `HEAD` | `/health` | — | Render health check. This does not prove OpenAI access. |
 | `POST` | `/ocr` | Multipart `file` | Transcribe an image or PDF |
-| `POST` | `/segment` | JSON `{raw_text, expected_labels?}` | Split OCR text into labelled answers with warnings |
+| `POST` | `/segment` | JSON `{raw_text, expected_labels?, include_warnings?}` | Split OCR text into labelled answers (bare dict by default; warnings shape on opt-in, see below) |
 | `POST` | `/grade` | Form `rubric_str` plus `file` or `extracted_text` | Run segmentation and semantic grading |
 | `POST` | `/similarity` | JSON `{student_answer, rubric[]}` | Standalone similarity check |
 | `POST` | `/extract/from-document` | Multipart `file` | Parse a marking scheme into structured rubric JSON |
@@ -175,6 +176,10 @@ Field names below are illustrative of the current response model; use `app/model
 ```
 
 Retryable provider or segmentation failures return an error response rather than a successful all-zero grade. Invalid rubric input should be treated as a client/input error, not retried blindly.
+
+### Segmentation response contract
+
+`POST /segment` returns the bare `{label: answer}` dict by default, for existing consumers. Send `include_warnings: true` to get `{segments, segmentation_warnings, needs_review}` instead: `segments` is the same dict, `segmentation_warnings` carries every guardrail warning (`{code, question, suspected_merged_into, reason, occurrence?}`), and `needs_review` is true whenever the list is non-empty. `/grade` always returns `segmentation_warnings` plus top-level and per-question `needs_review`. Every unnumbered heading (`QUESTION`/`QTN`/`ANSWER` with no number) produces its own warning, numbered by `occurrence` in document order: `unlabeled_heading_inferred` when it was assigned a remaining question by document order, and `unlabeled_heading_unassigned` (`question: null`, whole-script needs-review) for each excess heading with no question left -- excess headings are never silently merged into the previous answer or dropped. A bare-dict `/segment` response is not proof the split was clean; callers that persist results must request warnings (or use `/grade`) and merge any warnings they detected locally regardless of what this service echoes. Supplied `ocr_warnings` on `/grade` are allowlisted to the codes this service emits (`ocr_page_failed`, `ocr_page_truncated`, `ocr_page_incomplete`, `ocr_low_quality`, `ocr_text_truncated`) and re-issued with canonical server reasons; unknown codes are a 422, never silently dropped or echoed.
 
 OCR truncation (any non-`stop` provider `finish_reason` -- `length`, `content_filter`, `tool_calls`, missing or unknown -- or the per-page/total char caps), a failed page, and `[illegible]` passages are returned in `ocr_warnings` (and as whole-script `segmentation_warnings`), set `needs_review` on **every** question and on the top-level response, because the page-to-question mapping is unknown: a partially transcribed script is never a silent clean grade. The `/ocr` response carries the same `warnings`, `needs_review` and `truncated` fields; a caller that OCRs first should pass those warnings back to `/grade` as the optional `ocr_warnings` form field (JSON list) so they survive to the grade response. Rubric extraction and the segmentation fallback likewise reject any non-`stop` finish reason instead of accepting partial output, and identity extraction returns no matric from a truncated page. An answer longer than the 6000-char embedding cap is scored on its prefix only and flagged `embedding_input_truncated` with `needs_review`; `/similarity` reports `truncated_inputs`/`needs_review` likewise.
 
@@ -344,10 +349,11 @@ shared secret.
   the env vars in `.env.example` if a legitimate batch hits them.
 - Every request carries a provider budget: call cap
   (`PROVIDER_MAX_CALLS_PER_REQUEST`, default 100), estimated cost cap
-  (`PROVIDER_MAX_COST_UNITS_PER_REQUEST`, default 600000, ~tokens
-  including output caps; sized for the legitimate maximum of 30-page
-  OCR with retries + segmentation fallback + a 50-question/500-point
-  rubric, ~91 calls / ~502k units)
+  (`PROVIDER_MAX_COST_UNITS_PER_REQUEST`, default 2000000, ~tokens
+  including output caps and honest high-detail image tokens --
+  2833 base + 5667/tile for gpt-4o-mini, ~36835 per page; sized for
+  the legitimate maximum of 30-page OCR with retries + segmentation
+  fallback + a 50-question/500-point rubric, ~91 calls / ~1.91M units)
   and a deadline anchored at request start. A process-wide rolling
   hourly cap (`PROVIDER_GLOBAL_COST_UNITS_PER_HOUR` /
   `PROVIDER_GLOBAL_CALLS_PER_HOUR`) bounds total spend across callers.
@@ -470,8 +476,9 @@ nothing extra.
    usage/alerts and Render logs (status codes only) for the first batch.
 7. Platform gates before calling this done: verify Render proxy
    behaviour live before setting `TRUST_PROXY_HEADERS` +
-   `TRUSTED_PROXY_CIDRS`; pin the Docker base image by digest once CI
-   can resolve/verify it; keep the OpenAI project spend cap set (the
+   `TRUSTED_PROXY_CIDRS`; the Docker base image is digest-pinned
+   (verify the build in CI/platform preview before merge); keep the
+   OpenAI project spend cap set (the
    in-process global cap is per-instance); CI workflow changes need a
    token with workflow scope.
 

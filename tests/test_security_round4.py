@@ -345,9 +345,13 @@ class LegitMaxRubricBudgetTests(unittest.TestCase):
         # 40 OCR calls (30 pages + retries) + 1 segmentation fallback +
         # 50 combined embedding batches (50-question rubric).
         self.assertGreaterEqual(provider.DEFAULT_MAX_CALLS_PER_REQUEST, 91)
-        # OCR 40*6096 + fallback (200k/4+8192) + answer embeddings
+        # OCR 40 * (image 2833+6*5667 + output cap 4096 + prompt
+        # ~250) + fallback (200k/4+8192) + answer embeddings
         # (50*6000/4) + rubric embeddings (500k JSON chars/4).
-        legit_cost = 40 * 6096 + (200_000 // 4 + 8192) + 75_000 + 125_000
+        # Round 7 corrected the image-token estimate (was a flat
+        # 2000/page); defaults were rescaled to match.
+        legit_cost = (40 * (2833 + 6 * 5667 + 4096 + 250)
+                      + (200_000 // 4 + 8192) + 75_000 + 125_000)
         self.assertGreaterEqual(
             provider.DEFAULT_MAX_COST_UNITS_PER_REQUEST, legit_cost)
         budget = provider.ProviderBudget(deadline_seconds=60)

@@ -155,15 +155,18 @@ from contextlib import contextmanager
 
 # Defaults sized for the legitimate worst case, with headroom, far below
 # unbounded. Legitimate maximum: 30-page OCR with retries (40 calls x
-# ~6096 units = 243,840) + segmentation fallback (200k chars/4 + 8192 =
-# 58,192) + embeddings for a maximum rubric (50 answers truncated to
-# 6000 chars = 75,000; rubric JSON capped at 500k chars = 125,000) is
-# ~502k units and 40 + 1 + 50 = 91 calls (one combined answer+points
-# embedding batch per question). The old 80-call / 400k defaults rejected
-# that legitimate request part-way through grading.
+# ~41,181 units = 1,647,240; see estimate_image_cost -- a high-detail
+# gpt-4o-mini page is ~36,835 image tokens, not the ~2,000 previously
+# reserved, so the unit defaults below were rescaled ~3.3x when the
+# estimate was corrected; the dollar bound is unchanged) +
+# segmentation fallback (200k chars/4 + 8192 = 58,192) + embeddings
+# for a maximum rubric (50 answers truncated to 6000 chars = 75,000;
+# rubric JSON capped at 500k chars = 125,000) is ~1.91M units and
+# 40 + 1 + 50 = 91 calls (one combined answer+points embedding batch
+# per question).
 DEFAULT_MAX_CALLS_PER_REQUEST = 100
-DEFAULT_MAX_COST_UNITS_PER_REQUEST = 600_000
-DEFAULT_GLOBAL_COST_UNITS_PER_HOUR = 4_000_000
+DEFAULT_MAX_COST_UNITS_PER_REQUEST = 2_000_000
+DEFAULT_GLOBAL_COST_UNITS_PER_HOUR = 13_000_000
 DEFAULT_GLOBAL_CALLS_PER_HOUR = 4_000
 _GLOBAL_WINDOW_SECONDS = 3600.0
 
@@ -201,12 +204,28 @@ def estimate_text_cost(*texts: str, output_token_cap: int = 0) -> int:
     return max(1, units + max(0, int(output_token_cap)))
 
 
+# gpt-4o-mini high-detail image tokens (provider-documented tile
+# scheme): 2,833 base + 5,667 per 512px tile after fitting the image
+# in 2048x2048 and scaling the shortest side to 768px. A normal exam
+# page (A4 aspect) lands on 6 tiles = 36,835 tokens. The previous
+# flat 2,000 allowance under-reserved a vision call ~18x, so the
+# cost cap bound far less spend than its arithmetic claimed.
+_IMAGE_BASE_TOKENS = 2_833
+_IMAGE_TILE_TOKENS = 5_667
+_IMAGE_WORST_CASE_TILES = 6
+
+
 def estimate_image_cost(image_bytes_len: int = 0,
                         output_token_cap: int = 4096) -> int:
-    """Vision call estimate: fixed high-detail image token allowance plus
-    output cap. Deliberately not proportional to file bytes, which a
-    caller could inflate or deflate independently of provider billing."""
-    return 2_000 + max(0, int(output_token_cap))
+    """Vision call estimate: high-detail image tokens for a bounded
+    page render plus the output cap. Deliberately not proportional
+    to file bytes, which a caller could inflate or deflate
+    independently of provider billing; page geometry/aspect is
+    bounded upstream (render pixel cap), so the worst-case tile
+    count for a normal page is the honest reserve."""
+    return (_IMAGE_BASE_TOKENS
+            + _IMAGE_WORST_CASE_TILES * _IMAGE_TILE_TOKENS
+            + max(0, int(output_token_cap)))
 
 
 class _GlobalProviderCap:
@@ -229,7 +248,7 @@ class _GlobalProviderCap:
         now = _time.monotonic()
         max_cost = _env_int("PROVIDER_GLOBAL_COST_UNITS_PER_HOUR",
                             DEFAULT_GLOBAL_COST_UNITS_PER_HOUR,
-                            1_000, 20_000_000)
+                            1_000, 40_000_000)
         max_calls = _env_int("PROVIDER_GLOBAL_CALLS_PER_HOUR",
                              DEFAULT_GLOBAL_CALLS_PER_HOUR, 1, 20_000)
         with self._lock:
@@ -277,7 +296,7 @@ class ProviderBudget:
         if max_cost_units is None:
             max_cost_units = _env_int(
                 "PROVIDER_MAX_COST_UNITS_PER_REQUEST",
-                DEFAULT_MAX_COST_UNITS_PER_REQUEST, 1_000, 2_000_000)
+                DEFAULT_MAX_COST_UNITS_PER_REQUEST, 1_000, 4_000_000)
         self.max_cost_units = max(1, int(max_cost_units))
         self._used = 0
         self._cost_used = 0

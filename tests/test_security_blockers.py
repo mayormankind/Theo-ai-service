@@ -357,11 +357,12 @@ class RateConcurrencyTimeoutTests(SecurityTestCase):
 
         def slow_segment(*args, **kwargs):
             time.sleep(2)
-            return {"1": "late"}
+            return {"1": "late"}, []
 
         with mock.patch.dict(os.environ, {"REQUEST_TIMEOUT_SECONDS": "1"}):
             security.reset_security_state_for_tests()
-            with mock.patch("app.main.segment_answers", side_effect=slow_segment):
+            with mock.patch("app.main.segment_answers_with_warnings",
+                            side_effect=slow_segment):
                 resp = self.client.post(
                     "/segment", json=segment_payload(), headers=AUTH)
             self.assertEqual(resp.status_code, 504)

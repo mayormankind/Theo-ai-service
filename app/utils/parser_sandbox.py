@@ -225,13 +225,18 @@ def run_capped(argv: list, payload: bytes, *, timeout: float,
         try:
             proc.wait(timeout=max(0.1, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
-            raise ParserError("Could not read the file.") from None
+            # Deadline expiry is a resource failure, not a bad upload.
+            raise ParserError("Could not read the file.",
+                              retryable=True) from None
     except ParserError:
         _terminate_and_reap(proc)
         raise
     except Exception:
+        # Spawn/IO failure on our side: retryable, never blamed on
+        # the caller's file as a 400.
         _terminate_and_reap(proc)
-        raise ParserError("Could not read the file.") from None
+        raise ParserError("Could not read the file.",
+                          retryable=True) from None
     finally:
         if feeder is not None:
             feeder.join(timeout=1)
@@ -242,7 +247,11 @@ def run_capped(argv: list, payload: bytes, *, timeout: float,
             except Exception:
                 pass
     if proc.returncode != 0:
-        raise ParserError("Could not read the file.")
+        # Signal-killed (rlimit CPU/memory, crash) is a resource/
+        # server failure the caller may retry; a clean non-zero exit
+        # is the child refusing the input.
+        raise ParserError("Could not read the file.",
+                          retryable=proc.returncode < 0)
     return bytes(out)
 
 
@@ -271,7 +280,10 @@ def run_parser(operation: str, data: bytes, args: dict | None = None,
     except ParserError:
         raise
     except Exception as exc:
-        raise ParserError("Could not read the file.") from None
+        # Ambient budget deadline/cancellation: retryable, not a
+        # verdict on the uploaded file.
+        raise ParserError("Could not read the file.",
+                          retryable=True) from None
 
     if not _sandbox_enabled():
         from app.utils import parser_worker
@@ -279,7 +291,13 @@ def run_parser(operation: str, data: bytes, args: dict | None = None,
         try:
             return parser_worker._OPS[operation](data, args or {})
         except parser_worker.WorkerError as exc:
-            raise ParserError(_safe_parser_message(str(exc))) from None
+            raise ParserError(
+                _safe_parser_message(str(exc)),
+                retryable=bool(getattr(exc, "retryable", False)),
+            ) from None
+        except MemoryError:
+            raise ParserError("Could not read the file.",
+                              retryable=True) from None
 
     header = json.dumps({"op": operation, "args": args or {}}).encode()
     env = _child_env({
@@ -299,10 +317,19 @@ def run_parser(operation: str, data: bytes, args: dict | None = None,
     try:
         reply = json.loads(raw.decode("utf-8"))
     except Exception:
-        raise ParserError("Could not read the file.") from None
+        # Child produced no parseable reply (crash/bug): server-side
+        # and retryable, not a 400 against the upload.
+        raise ParserError("Could not read the file.",
+                          retryable=True) from None
+    if not isinstance(reply, dict):
+        raise ParserError("Could not read the file.", retryable=True)
     if not reply.get("ok"):
-        raise ParserError(_safe_parser_message(reply.get("error")))
+        # The message is allowlisted; the retryable flag is honoured
+        # only as a literal boolean from the child protocol.
+        raise ParserError(
+            _safe_parser_message(reply.get("error")),
+            retryable=reply.get("retryable") is True)
     result = reply.get("result")
     if not isinstance(result, dict):
-        raise ParserError("Could not read the file.")
+        raise ParserError("Could not read the file.", retryable=True)
     return result

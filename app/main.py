@@ -27,6 +27,7 @@ from app.utils.parser_sandbox import ensure_parent_non_dumpable
 ensure_parent_non_dumpable()
 
 from app.models.request_models import SegmentRequest
+from app.models.response_models import SegmentResponse, SegmentationWarning
 from app.utils.concurrency import run_heavy_sync
 from app.routes import grading, ocr, rubric_extraction, similarity
 from app.routes.identity import router as identity_router
@@ -36,7 +37,10 @@ from app.security import (
     proxy_config_valid,
     safe_path_label,
 )
-from app.services.segmentation_service import SegmentationError, segment_answers
+from app.services.segmentation_service import (
+    SegmentationError,
+    segment_answers_with_warnings,
+)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("theograder.ai_service")
@@ -104,13 +108,31 @@ async def segment_endpoint(req: SegmentRequest):
 
     Pass ``expected_labels`` (the rubric's question labels) to get rubric-aware
     segmentation, which is far more accurate and fully deterministic.
+
+    Response contract: by default the bare ``{label: answer}`` dict
+    existing consumers parse. With ``include_warnings: true`` the
+    response is ``{segments, segmentation_warnings, needs_review}``
+    (see SegmentResponse): every excess/unassigned unnumbered heading
+    appears as its own warning and ``needs_review`` is True whenever
+    any warning exists. Callers that persist results should request
+    warnings (or use /grade, which always returns them) and must not
+    treat a bare-dict response as proof the split was clean.
     """
     try:
-        segments = await run_heavy_sync(
-            segment_answers, req.raw_text, expected_labels=req.expected_labels
+        segments, warnings = await run_heavy_sync(
+            segment_answers_with_warnings, req.raw_text,
+            expected_labels=req.expected_labels,
         )
     except SegmentationError:
         # Never return an uncategorised blob as if it were answers, and never
         # echo internal/provider detail to the caller.
         raise HTTPException(status_code=503, detail="Segmentation unavailable")
-    return segments
+    if not req.include_warnings:
+        return segments
+    return SegmentResponse(
+        segments=segments,
+        segmentation_warnings=[
+            SegmentationWarning(**warning) for warning in warnings
+        ],
+        needs_review=bool(warnings),
+    )

@@ -58,6 +58,11 @@ class SegmentRequest(BaseModel):
     expected_labels: Optional[List[str]] = Field(
         default=None, max_length=MAX_EXPECTED_LABELS
     )
+    # Backward-compatible opt-in: False (default) keeps the bare
+    # {label: answer} response existing consumers parse; True returns
+    # {segments, segmentation_warnings, needs_review} so excess or
+    # unassigned headings are visible instead of silently merged.
+    include_warnings: bool = False
 
     @field_validator("expected_labels")
     @classmethod

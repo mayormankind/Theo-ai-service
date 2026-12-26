@@ -241,7 +241,13 @@ class GradeWarningsPassthroughTests(unittest.TestCase):
         })
         self.assertEqual(resp.status_code, 200, resp.text)
         body = resp.json()
-        self.assertEqual(body["ocr_warnings"], supplied)
+        # Round 7: supplied warnings are allowlisted and re-issued
+        # with the canonical server reason, never echoed verbatim.
+        self.assertEqual(body["ocr_warnings"], [{
+            "code": "ocr_page_incomplete", "page": 2,
+            "reason": "OCR output for page 2 was incomplete; the "
+                      "provider did not finish the page and part of "
+                      "it may be missing or refused."}])
         self.assertTrue(body["needs_review"])
         self.assertTrue(body["questions"][0]["needs_review"])
         self.assertTrue(any(
@@ -261,7 +267,8 @@ class GradeWarningsPassthroughTests(unittest.TestCase):
     def test_malformed_supplied_warnings_422_not_dropped(self):
         for bad in ("not json", json.dumps({"code": "x"}),
                     json.dumps([{"code": "Bad Code!", "reason": "r"}]),
-                    json.dumps([{"code": "ocr_low_quality"}])):
+                    json.dumps([{"code": "not_a_real_code",
+                                 "reason": "r"}])):
             resp = self._grade({
                 "rubric_str": json.dumps(self.rubric),
                 "extracted_text": "Question 1\n" + LONG,

@@ -192,8 +192,14 @@ def _compute_confidence(rubric: ExtractedRubric) -> float:
 
 def _validate_parts(rubric: ExtractedRubric) -> None:
     """Cross-field sanity the schema cannot express: labels filled in,
-    question numbers unique, marks consistent with the stated total."""
+    question numbers unique, and no empty shell rubric -- a question
+    with no parts, a part with neither key points nor an expected
+    answer, blank key points, or zero marks throughout is a partial/
+    truncated extraction, not a usable marking scheme, and must fail
+    instead of persisting as a rubric that grades everything 0."""
     if not rubric.questions:
+        raise ValueError("Invalid model response")
+    if rubric.totalMarks <= 0:
         raise ValueError("Invalid model response")
     seen = set()
     for question in rubric.questions:
@@ -201,7 +207,13 @@ def _validate_parts(rubric: ExtractedRubric) -> None:
         if not number or number in seen:
             raise ValueError("Invalid model response")
         seen.add(number)
+        if not question.parts or question.maxScore <= 0:
+            raise ValueError("Invalid model response")
         for idx, part in enumerate(question.parts):
+            if any(not point.strip() for point in part.keyPoints):
+                raise ValueError("Invalid model response")
+            if not part.keyPoints and not part.expectedAnswer.strip():
+                raise ValueError("Invalid model response")
             if not part.label.strip():
                 part.label = chr(97 + idx) if idx < 26 else str(idx + 1)
 
@@ -225,7 +237,8 @@ def _extract_from_text_sync(text: str) -> ExtractionResult:
         f"Text to analyze:\n{_delimit(text)}"
     )
     remaining = consume_provider_call(
-        cost_units=estimate_text_cost(prompt, output_token_cap=4096))
+        cost_units=estimate_text_cost(
+            _SYSTEM_PROMPT, prompt, output_token_cap=4096))
     kwargs = {}
     if remaining is not None:
         kwargs["timeout"] = max(1.0, min(remaining, 120.0))
@@ -271,7 +284,7 @@ def _extract_from_image_sync(file_bytes: bytes, kind: str) -> ExtractionResult:
     )
     remaining = consume_provider_call(
         cost_units=estimate_image_cost(len(clean_bytes))
-        + estimate_text_cost(prompt))
+        + estimate_text_cost(_SYSTEM_PROMPT, prompt))
     kwargs = {}
     if remaining is not None:
         kwargs["timeout"] = max(1.0, min(remaining, 120.0))

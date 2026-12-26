@@ -154,8 +154,12 @@ def extract_page_text_with_status(image_bytes: bytes,
                 return "", status
             text = content.strip()
             finish_reason = getattr(choices[0], "finish_reason", None)
-            if isinstance(finish_reason, str) and len(finish_reason) <= 64:
-                status["finish_reason"] = finish_reason
+            # Allowlist only: a raw provider string is never stored or
+            # propagated; anything unknown classifies as incomplete.
+            status["finish_reason"] = (
+                finish_reason if finish_reason in (
+                    "stop", "length", "content_filter", "tool_calls",
+                    "function_call") else "unknown")
             if not is_stop_finish_reason(choices[0]):
                 # length/content_filter/tool_calls/missing/unknown:
                 # partial or refused output, never a clean transcript.
@@ -256,8 +260,13 @@ def _render_pdf_page(file_bytes: bytes, page: int, dpi: int,
             file_bytes, timeout=timeout,
             max_output=_MAX_RENDER_OUTPUT_BYTES, env=env,
         )
-    except ParserError:
-        raise InvalidUpload("Could not read the PDF file.") from None
+    except ParserError as exc:
+        # Preserve retryable classification: a render timeout/resource
+        # kill is a 503, not a 400 verdict on the upload.
+        raise InvalidUpload(
+            "Could not read the PDF file.",
+            status_code=503 if getattr(exc, "retryable", False)
+            else 400) from None
     # PNG -> JPEG conversion runs in the parser sandbox, not here: the
     # PNG is poppler's rendering of an attacker PDF, and Pillow must not
     # decode untrusted bytes in the process holding the secrets.
@@ -273,6 +282,11 @@ def _render_pdf_page(file_bytes: bytes, page: int, dpi: int,
         jpeg_bytes = base64.b64decode(result["image_b64"], validate=True)
     except InvalidUpload:
         raise
+    except ParserError as exc:
+        raise InvalidUpload(
+            "Could not read the PDF file.",
+            status_code=503 if getattr(exc, "retryable", False)
+            else 400) from None
     except Exception:
         raise InvalidUpload("Could not read the PDF file.") from None
     if not jpeg_bytes or sniff_kind(jpeg_bytes) != "jpeg":

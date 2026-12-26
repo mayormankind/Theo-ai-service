@@ -1,8 +1,9 @@
-# Pinned to an exact patch release (not the floating 3.11 tag) so image
-# rebuilds are reproducible. TODO(platform gate): pin by digest
-# (python:3.11.11-slim-bookworm@sha256:...) once the digest can be
-# resolved and verified in CI; a tag alone can be repointed upstream.
-FROM python:3.11.11-slim-bookworm
+# Pinned by digest (multi-arch index) as well as exact patch tag so
+# rebuilds are reproducible and a repointed tag cannot change the
+# base image. Digest resolved 2026-12-27 and cross-verified against
+# both the Docker Hub tag API and the registry manifest HEAD
+# (Docker-Content-Digest); bump tag and digest together deliberately.
+FROM python:3.11.11-slim-bookworm@sha256:081075da77b2b55c23c088251026fb69a7b2bf92471e491ff5fd75c192fd38e5
 
 # PORT is 8000 everywhere (EXPOSE, CMD default, healthcheck default,
 # docker-compose mapping/environment, render.yaml, start.sh): a stray
