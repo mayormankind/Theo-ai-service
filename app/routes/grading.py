@@ -181,7 +181,10 @@ async def grade_endpoint(
     # Step 2: Rubric-aware segmentation.
     # Passing the rubric's canonical labels makes segmentation deterministic and
     # stops answers from merging/fragmenting on unusual labelling styles.
-    expected_labels = [normalize_question_label(k) for k in rubric_data.keys()]
+    from app.models.request_models import sanitise_labels
+
+    expected_labels = sanitise_labels(
+        [normalize_question_label(k) for k in rubric_data.keys()])
     try:
         segmented_answers, segmentation_warnings = await run_in_threadpool(
             segment_answers_with_warnings, raw_text, expected_labels=expected_labels

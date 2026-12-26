@@ -271,9 +271,11 @@ shared secret.
 
 - Every non-health endpoint requires header `x-theograder-ai-secret`
   matching `AI_SERVICE_SHARED_SECRET` (minimum 32 characters, constant-time
-  comparison). In production a missing/short secret fails closed with 503;
-  a wrong secret gets 401. Local development may omit it only with
-  `ENVIRONMENT=development`.
+  comparison). Length alone is not accepted: repeated-character,
+  short-period and placeholder secrets also fail closed. In production a
+  missing/weak secret fails closed with 503; a wrong secret gets 401.
+  Local development may omit it only with `ENVIRONMENT=development`.
+  Generate the secret randomly (for example 32+ bytes hex/base64).
 - No CORS by default. Setting `FRONTEND_ORIGIN` to one exact HTTPS origin
   enables CORS for that origin only, without credentials.
 - No endpoint fetches a caller-supplied URL. `POST /ocr-from-url` was
@@ -283,17 +285,39 @@ shared secret.
   addresses and redirect chains are unreachable through this service.
 - Uploads are capped (20 MB file / 21 MB request by default), sniffed by
   magic bytes (PDF/JPEG/PNG/WebP), PDFs are limited to 30 pages and images
-  to 10000 px per side / 40 megapixels. Text, rubric, question, batch and
-  label counts are bounded; per-IP and global rate limits, a concurrency
-  semaphore and a request timeout apply. Tune with the env vars in
-  `app/security.py` if a legitimate batch hits them.
+  to 10000 px per side / 40 megapixels. Request bodies (including chunked
+  bodies without `Content-Length`) are counted and rejected with 413
+  **before** the application runs, so truncated data is never processed.
+  PDFs are rendered and OCR'd one page at a time under per-page and total
+  pixel budgets. Text, rubric, question, batch and label counts are
+  bounded; question labels must match a strict grammar
+  (`1`, `2a`, `3.b`) and travel to the model as JSON data, never inside
+  the system prompt.
+- Per-IP, global and health rate limits, a concurrency semaphore and a
+  request timeout apply. Rate-limiter memory is hard-bounded (LRU buckets
+  with TTL pruning). `X-Forwarded-For` is **ignored by default**; set
+  `TRUST_PROXY_HEADERS` to the number of trusted appending proxies (for
+  example `1`) only after confirming the platform edge appends the real
+  client IP — the client address is then taken that many entries from the
+  right, never the spoofable first entry. `TRUSTED_PROXY_CIDRS` can
+  further restrict which peers may supply forwarded headers. Tune with
+  the env vars in `app/security.py` if a legitimate batch hits them.
+- Every request carries a provider budget
+  (`PROVIDER_MAX_CALLS_PER_REQUEST`, default 80, plus a deadline inside
+  the request timeout). OCR retries are capped at two attempts per page
+  and 40 provider calls per pipeline, so one request cannot amplify into
+  unbounded OpenAI spend. This complements, and does not replace, the
+  hard OpenAI project budget in the rollout checklist.
 - Errors are generic and logs never contain student text, rubric text,
   model output, provider messages or tracebacks. The embedding cache is
   in-memory only, keyed by SHA-256 hashes, size-bounded with a TTL.
-- Untrusted document/script text is delimited in prompts and the model is
-  told to treat it as data, never instructions. This reduces prompt
-  injection risk; it does not make model output trustworthy, so lecturer
-  review remains the control for scores.
+- Untrusted document/script text is wrapped in a per-request nonce
+  delimiter in prompts and the model is told to treat it as data, never
+  instructions. Identity extraction returns only a canonical matric
+  number or `null`, never a raw line fragment. Embedding responses are
+  validated for dimension, index and finite values before use. This
+  reduces prompt injection risk; it does not make model output
+  trustworthy, so lecturer review remains the control for scores.
 
 ### Rollout checklist (do not merge/deploy one side alone)
 

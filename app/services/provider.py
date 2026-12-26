@@ -52,3 +52,91 @@ def log_provider_error(event: str, exc: Exception) -> None:
     provider can contain student/rubric/model text and must not be logged."""
     status = getattr(exc, "status_code", None)
     logger.warning("%s type=%s status=%s", event, type(exc).__name__, status)
+
+
+# ---------------------------------------------------------------------------
+# Per-request provider call budget
+# ---------------------------------------------------------------------------
+# One inbound request must not be able to amplify into unbounded OpenAI
+# spend through retries or many pages. The security middleware installs a
+# budget (max provider calls + deadline) for every request; every provider
+# call site consumes from it before calling. Direct/library callers without
+# a budget installed get a conservative default budget per top-level
+# pipeline via ensure_budget().
+import contextvars
+import threading
+import time as _time
+from contextlib import contextmanager
+
+
+class ProviderBudget:
+    """Thread-safe cap on provider calls and wall-clock deadline."""
+
+    def __init__(self, max_calls: int = 80, deadline_seconds: float = 175.0):
+        self.max_calls = max(1, int(max_calls))
+        self.deadline = _time.monotonic() + max(0.001, float(deadline_seconds))
+        self._used = 0
+        self._lock = threading.Lock()
+
+    @property
+    def used(self) -> int:
+        with self._lock:
+            return self._used
+
+    def remaining_seconds(self) -> float:
+        return self.deadline - _time.monotonic()
+
+    def check_deadline(self) -> None:
+        if self.remaining_seconds() <= 0:
+            raise ProviderUnavailable("AI provider deadline exceeded")
+
+    def consume(self, calls: int = 1) -> float:
+        """Reserve `calls` provider calls. Returns seconds remaining for
+        use as the per-call provider timeout. Raises ProviderUnavailable
+        when the call cap or deadline is exhausted, before any spend."""
+        with self._lock:
+            if self._used + calls > self.max_calls:
+                raise ProviderUnavailable("AI provider call budget exceeded")
+            remaining = self.remaining_seconds()
+            if remaining <= 0:
+                raise ProviderUnavailable("AI provider deadline exceeded")
+            self._used += calls
+            return remaining
+
+
+_current_budget: contextvars.ContextVar = contextvars.ContextVar(
+    "theograder_provider_budget", default=None
+)
+
+
+def current_budget() -> "ProviderBudget | None":
+    return _current_budget.get()
+
+
+@contextmanager
+def budget_scope(budget: ProviderBudget):
+    token = _current_budget.set(budget)
+    try:
+        yield budget
+    finally:
+        _current_budget.reset(token)
+
+
+def ensure_budget(max_calls: int = 80, deadline_seconds: float = 175.0):
+    """Return (budget, created). Pipelines called outside the middleware
+    (tests, scripts) still get a bounded budget instead of none."""
+    existing = current_budget()
+    if existing is not None:
+        return existing, False
+    return ProviderBudget(max_calls=max_calls,
+                          deadline_seconds=deadline_seconds), True
+
+
+def consume_provider_call(calls: int = 1) -> float | None:
+    """Consume from the ambient budget if one is installed. Returns the
+    remaining seconds (for per-call timeout), or None when no budget is
+    installed and the caller's own bounds apply."""
+    budget = current_budget()
+    if budget is None:
+        return None
+    return budget.consume(calls)

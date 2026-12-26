@@ -1,4 +1,6 @@
-FROM python:3.11-slim-bookworm
+# Pinned to an exact patch release (not the floating 3.11 tag) so image
+# rebuilds are reproducible. Bump deliberately with a rebuild + test run.
+FROM python:3.11.11-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -6,8 +8,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 # poppler-utils renders PDF pages for OCR. No compiler/GL stack is needed:
 # opencv and nltk were removed with the code that used them.
+# poppler-utils pinned to the bookworm release version; if Debian
+# supersedes it, bump this pin deliberately rather than floating.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends poppler-utils \
+    && apt-get install -y --no-install-recommends poppler-utils=22.12.0-2+deb12u1 \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 

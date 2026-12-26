@@ -7,7 +7,6 @@ form data (field ``file``), like /ocr. The response no longer includes a
 ``raw_text`` excerpt of the student's first page.
 """
 import logging
-import re as _re
 
 from fastapi import APIRouter, File, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
@@ -28,35 +27,19 @@ router = APIRouter()
 # ---------------------------------------------------------------------------
 # Matric parsing — canonical normaliser (app/utils/matric.py)
 # ---------------------------------------------------------------------------
-# Canonical form: DEPT/YY/NNNN  (dept letters / 2-digit year / 3-5 digit serial)
-# The shared normaliser handles: spaces inside components, missing slashes,
-# I/1 and S/5 confusion in the department code, lowercase, and a dash in the
-# serial. It returns None when the text does not support a clean matric —
-# it never invents one. Note what it does NOT do: a "J" stays a "J", so
-# "JF5/24/9315" normalises to "JFS/24/9315", not "IFS/24/9315".
-# extract_matric() below keeps the old raw-candidate fallback (returning the
-# unparsed text so the lecturer can edit it) but at a lower confidence, so
-# an unparsed value is never presented as a confident extraction. The raw
-# candidate is capped and single-line so it cannot smuggle page text out.
+# Canonical form: DEPT/YY/NNNN  (dept letters / 2-digit year / 3-5 digit
+# serial). Only a canonical matric is ever returned. There is deliberately
+# no raw-candidate fallback: returning an unparsed line fragment would
+# leak arbitrary first-page student text through this endpoint, so when
+# no canonical matric is found the answer is simply None at confidence 0
+# and the lecturer enters it manually.
 def normalize_matric(raw: str) -> str | None:
     """Normalise one matric candidate to DEPT/YY/NNNN, or None."""
     return _canonical_normalize(raw)
 
 
 def extract_matric(text: str) -> str | None:
-    matric = _canonical_extract(text)
-    if matric:
-        return matric
-    m = _re.search(
-        r"(?:candidate'?s?\s+number|matric(?:ulation)?(?:\s+(?:no\.?|number))?"
-        r"|id|no\.?)\s*[:\-]?\s*([^\n]+)",
-        text or "",
-        _re.IGNORECASE,
-    )
-    if m:
-        candidate = m.group(1).strip()[:64]
-        return candidate or None
-    return None
+    return _canonical_extract(text)
 
 
 def _extract_identity_sync(file_bytes: bytes, filename: str) -> dict:
@@ -65,9 +48,7 @@ def _extract_identity_sync(file_bytes: bytes, filename: str) -> dict:
         return {"matric": None, "confidence": 0}
     page_text = extract_page_text(pages[0])
     matric = extract_matric(page_text)
-    # 85 for a canonical DEPT/YY/NNNN matric, 50 for a raw unparsed
-    # candidate the lecturer still needs to check, 0 for nothing found.
-    confidence = 85 if is_valid_matric(matric) else (50 if matric else 0)
+    confidence = 85 if is_valid_matric(matric) else 0
     return {"matric": matric, "confidence": confidence}
 
 

@@ -370,9 +370,10 @@ class CachePrivacyTests(unittest.TestCase):
     def _fake_client(self):
         client = mock.Mock()
 
-        def create(model, input):
+        def create(model, input, **kwargs):
             return mock.Mock(data=[
-                mock.Mock(embedding=[0.1] * 1536) for _ in input
+                mock.Mock(embedding=[0.1] * 1536, index=i)
+                for i, _ in enumerate(input)
             ])
 
         client.embeddings.create.side_effect = create
@@ -477,9 +478,15 @@ class PromptDelimitingTests(unittest.TestCase):
         ):
             rubric_extraction._extract_from_text_sync(hostile)
         user_content = captured["messages"][1]["content"]
-        self.assertIn("<untrusted_document>", user_content)
-        # Only the real closing delimiter remains unescaped.
-        self.assertEqual(user_content.count("</untrusted_document>"), 1)
+        # Per-request nonce delimiter; the hostile closing tag is removed
+        # and only the real nonce closing delimiter remains.
+        import re as _re
+
+        self.assertRegex(user_content, r"<untrusted_document_[0-9a-f]{16}>")
+        self.assertEqual(
+            len(_re.findall(r"</untrusted_document_[0-9a-f]{16}>",
+                            user_content)), 1)
+        self.assertNotIn("</untrusted_document>", user_content)
         self.assertIn("untrusted", captured["messages"][0]["content"])
 
 

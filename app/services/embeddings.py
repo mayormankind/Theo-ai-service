@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import os
 import threading
 import time
@@ -18,7 +19,12 @@ from typing import List
 
 import numpy as np
 
-from app.services.provider import ProviderUnavailable, get_openai_client, log_provider_error
+from app.services.provider import (
+    ProviderUnavailable,
+    consume_provider_call,
+    get_openai_client,
+    log_provider_error,
+)
 
 logger = logging.getLogger("theograder.ai_service")
 
@@ -73,6 +79,10 @@ class _EmbeddingCache:
             if entry is None:
                 return None
             stored_at, vector = entry
+            if len(vector) != EMBEDDING_DIMENSIONS:
+                # Poisoned/corrupt entry: evict, never serve.
+                del self._entries[key]
+                return None
             if now - stored_at > _cache_ttl_seconds():
                 del self._entries[key]
                 return None
@@ -80,6 +90,8 @@ class _EmbeddingCache:
             return list(vector)
 
     def put(self, key: str, vector: List[float]) -> None:
+        if len(vector) != EMBEDDING_DIMENSIONS:
+            return
         limit = _cache_max_entries()
         if limit == 0:
             return
@@ -135,15 +147,34 @@ def get_embeddings_batch(texts: List[str]) -> List[List[float]]:
     if uncached_texts:
         try:
             client = get_openai_client()
+            remaining = consume_provider_call()
+            kwargs = {}
+            if remaining is not None:
+                kwargs["timeout"] = max(1.0, min(remaining, 120.0))
             response = client.embeddings.create(
-                model=EMBEDDING_MODEL, input=uncached_texts
+                model=EMBEDDING_MODEL, input=uncached_texts, **kwargs
             )
             if len(response.data) != len(uncached_texts):
                 raise EmbeddingError("Embedding provider unavailable")
-            for position, embedding_data in enumerate(response.data):
-                vector = list(embedding_data.embedding)
-                _cache.put(uncached_keys[position], vector)
-                embeddings[uncached_indices[position]] = vector
+            # Validate indices and vectors before trusting any of them:
+            # a malformed/short/non-finite vector must abort grading,
+            # never silently score against a wrong-dimension space.
+            seen_indices = set()
+            for embedding_data in response.data:
+                index = getattr(embedding_data, "index", None)
+                if (not isinstance(index, int) or isinstance(index, bool)
+                        or index < 0 or index >= len(uncached_texts)
+                        or index in seen_indices):
+                    raise EmbeddingError("Embedding provider unavailable")
+                seen_indices.add(index)
+                raw_vector = embedding_data.embedding
+                if len(raw_vector) != EMBEDDING_DIMENSIONS:
+                    raise EmbeddingError("Embedding provider unavailable")
+                vector = [float(v) for v in raw_vector]
+                if not all(math.isfinite(v) for v in vector):
+                    raise EmbeddingError("Embedding provider unavailable")
+                _cache.put(uncached_keys[index], vector)
+                embeddings[uncached_indices[index]] = vector
         except EmbeddingError:
             raise
         except ProviderUnavailable:
@@ -156,7 +187,11 @@ def get_embeddings_batch(texts: List[str]) -> List[List[float]]:
 
 
 def cosine_similarity(a: List[float], b: List[float]) -> float:
-    if not a or not b or len(a) != len(b):
+    if (not a or not b or len(a) != EMBEDDING_DIMENSIONS
+            or len(b) != EMBEDDING_DIMENSIONS):
+        return 0.0
+    if not all(math.isfinite(v) for v in a) or not all(
+            math.isfinite(v) for v in b):
         return 0.0
     a_array = np.array(a, dtype=float)
     b_array = np.array(b, dtype=float)
