@@ -1,0 +1,3 @@
+-r requirements.txt
+# TestClient transport (also a production transitive via openai).
+httpx2==2.18.2

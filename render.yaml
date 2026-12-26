@@ -3,11 +3,39 @@ services:
     name: ai-service
     env: docker
     plan: free
-
+    # Coordinated rollout: this service now requires the shared secret on
+    # every non-health route, so it must not auto-deploy ahead of the
+    # frontend change that sends it. Re-enable only after the rollout
+    # checklist in README.md is complete.
+    autoDeploy: false
     envVars:
       - key: PORT
-        value: 8000       
+        value: 8000
+      - key: ENVIRONMENT
+        value: production
+      # Set in the Render dashboard only. Use a different secret value for
+      # Preview vs Production, matching the frontend's server-side env for
+      # the same scope. Never commit a real value here.
       - key: OPENAI_API_KEY
         sync: false
+      - key: AI_SERVICE_SHARED_SECRET
+        sync: false
+      # Optional: one exact HTTPS origin if browser CORS is ever required.
+      # Leave unset for server-to-server only (the expected setup).
+      - key: FRONTEND_ORIGIN
+        sync: false
     healthCheckPath: /health
-    autoDeploy: true
+    # Platform gates (dashboard/ops decisions, not set here):
+    # - Proxy identity: only set TRUST_PROXY_HEADERS (hops) together
+    #   with TRUSTED_PROXY_CIDRS (Render edge peer ranges) after
+    #   verifying live that the edge appends X-Forwarded-For; until
+    #   then forwarded headers are ignored and rate limits key on the
+    #   direct peer. Verify with a controlled request, not by guessing.
+    # - Set a provider-side spend limit on the OpenAI account; the
+    #   in-process global cap is per-instance only.
+    # - Read-only root filesystem / resource limits if the plan allows.
+    # - Instance sizing: the joint memory budget (README "Instance
+    #   sizing") needs a >=1GiB instance at the concurrency cap of 2.
+    #   The free plan above is unchanged here because plan/host is a
+    #   separate platform decision; do not merge/deploy expecting the
+    #   worst case to fit a 512MiB instance.

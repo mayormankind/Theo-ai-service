@@ -55,6 +55,7 @@ nosetests.xml
 coverage.xml
 
 # Project specific
+embedding_cache.json
 nltk_data/
 __pypackages__/
 .ipynb_checkpoints/

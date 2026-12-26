@@ -227,7 +227,9 @@ class GuardrailWarningTests(unittest.TestCase):
         self.assertEqual(list(segments), ["1", "2", "3"])
         self.assertIn("Middle answer", segments["2"])
         self.assertNotIn("Middle answer", segments["1"])
-        self.assertEqual(warnings, [])
+        # Inferred label is a guess: flagged needs-review, not silent.
+        inferred = find(warnings, "unlabeled_heading_inferred", "2")
+        self.assertEqual(len(inferred), 1)
 
     def test_normal_choose_three_of_five_has_no_warnings(self):
         text = (
@@ -291,14 +293,17 @@ class UncategorizedWipeTests(unittest.TestCase):
     which graded every question 0 and replaced the previous result."""
 
     def test_fallback_raises_when_client_unavailable(self):
-        with mock.patch.object(seg, "client", None):
+        from app.services.provider import ProviderUnavailable
+        with mock.patch.object(
+            seg, "get_openai_client", side_effect=ProviderUnavailable("down")
+        ):
             with self.assertRaises(SegmentationError):
                 intelligent_segmentation_fallback(LONG, ["1", "2"])
 
     def test_fallback_raises_on_provider_error(self):
         broken = mock.Mock()
         broken.chat.completions.create.side_effect = RuntimeError("down")
-        with mock.patch.object(seg, "client", broken):
+        with mock.patch.object(seg, "get_openai_client", return_value=broken):
             with self.assertRaises(SegmentationError):
                 intelligent_segmentation_fallback(LONG, ["1", "2"])
 
@@ -307,13 +312,13 @@ class UncategorizedWipeTests(unittest.TestCase):
         message = mock.Mock()
         message.content = payload
         client.chat.completions.create.return_value = mock.Mock(
-            choices=[mock.Mock(message=message)]
+            choices=[mock.Mock(message=message, finish_reason="stop")]
         )
         return client
 
     def test_fallback_rejects_uncategorized_only(self):
         client = self._client_returning('{"Uncategorized": "whole script"}')
-        with mock.patch.object(seg, "client", client):
+        with mock.patch.object(seg, "get_openai_client", return_value=client):
             with self.assertRaises(SegmentationError):
                 intelligent_segmentation_fallback(LONG, ["1", "2"])
 
@@ -321,7 +326,7 @@ class UncategorizedWipeTests(unittest.TestCase):
         client = self._client_returning(
             '{"1": "real answer", "9": "invented", "Uncategorized": "blob"}'
         )
-        with mock.patch.object(seg, "client", client):
+        with mock.patch.object(seg, "get_openai_client", return_value=client):
             result = intelligent_segmentation_fallback(LONG, ["1", "2"])
         self.assertEqual(result, {"1": "real answer"})
 

@@ -1,0 +1,54 @@
+# Strict build context: only app/ and requirements.lock are copied in the
+# Dockerfile, and everything else is excluded from the context entirely so
+# local secrets/caches can never be baked into an image layer.
+*
+!app
+!app/**
+!requirements.lock
+**/__pycache__
+**/*.pyc
+# Secret patterns at ANY depth, after the !app/** re-inclusion above:
+# root-only patterns (.env, *.key) did not exclude app/.env or
+# app/secret.key from the build context.
+**/.env
+**/.env.*
+**/*.key
+**/*.pem
+**/*.p12
+**/*.pfx
+**/*secret*
+**/*credential*
+**/credentials*
+**/id_rsa*
+**/.aws/**
+**/.ssh/**
+**/embedding_cache.json
+embedding_cache.json
+# Wider secret/artefact coverage at any depth (round 5): key material,
+# credential stores, databases, logs and editor/OS droppings must not
+# enter the build context even under app/.
+**/*.env
+**/*.crt
+**/*.cer
+**/*.der
+**/*.p8
+**/*.jks
+**/*.keystore
+**/*token*
+**/*password*
+**/*.tfstate
+**/*.tfvars
+**/.netrc
+**/.npmrc
+**/.pypirc
+**/.git/**
+**/*.sqlite
+**/*.sqlite3
+**/*.db
+**/*.log
+**/*.bak
+**/*.swp
+**/.DS_Store
+**/venv/**
+**/.venv/**
+**/node_modules/**
