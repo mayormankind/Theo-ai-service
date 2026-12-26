@@ -25,3 +25,12 @@ services:
       - key: FRONTEND_ORIGIN
         sync: false
     healthCheckPath: /health
+    # Platform gates (dashboard/ops decisions, not set here):
+    # - Proxy identity: only set TRUST_PROXY_HEADERS (hops) together
+    #   with TRUSTED_PROXY_CIDRS (Render edge peer ranges) after
+    #   verifying live that the edge appends X-Forwarded-For; until
+    #   then forwarded headers are ignored and rate limits key on the
+    #   direct peer. Verify with a controlled request, not by guessing.
+    # - Set a provider-side spend limit on the OpenAI account; the
+    #   in-process global cap is per-instance only.
+    # - Read-only root filesystem / resource limits if the plan allows.

@@ -9,6 +9,7 @@ with LRU eviction, and nothing is written to disk.
 from __future__ import annotations
 
 import hashlib
+import secrets as _secrets
 import logging
 import math
 import os
@@ -22,6 +23,7 @@ import numpy as np
 from app.services.provider import (
     ProviderUnavailable,
     consume_provider_call,
+    estimate_text_cost,
     get_openai_client,
     log_provider_error,
 )
@@ -47,8 +49,10 @@ class EmbeddingError(Exception):
 
 
 def _cache_max_entries() -> int:
+    # Each entry is 1536 floats (~12KB); 2048 entries bounds the cache
+    # near 25MB regardless of env configuration.
     try:
-        return max(0, min(int(os.getenv("EMBEDDING_CACHE_MAX_ENTRIES", "512")), 10000))
+        return max(0, min(int(os.getenv("EMBEDDING_CACHE_MAX_ENTRIES", "512")), 2048))
     except ValueError:
         return 512
 
@@ -60,10 +64,18 @@ def _cache_ttl_seconds() -> float:
         return 3600.0
 
 
+# Per-process random key: cache keys are keyed hashes, so they cannot be
+# dictionary-attacked offline to recover student/rubric text, and they
+# are useless outside this process.
+_CACHE_KEY = _secrets.token_bytes(32)
+
+
 def cache_key(text: str) -> str:
-    """Hash key: raw student/rubric text is never stored as a key."""
-    return hashlib.sha256(
-        (EMBEDDING_MODEL + "\x00" + text).encode("utf-8")
+    """Keyed-hash key: raw student/rubric text is never stored."""
+    return hashlib.blake2b(
+        (EMBEDDING_MODEL + "\x00" + str(EMBEDDING_DIMENSIONS) + "\x00"
+         + text).encode("utf-8"),
+        key=_CACHE_KEY, digest_size=32,
     ).hexdigest()
 
 
@@ -79,7 +91,9 @@ class _EmbeddingCache:
             if entry is None:
                 return None
             stored_at, vector = entry
-            if len(vector) != EMBEDDING_DIMENSIONS:
+            if (len(vector) != EMBEDDING_DIMENSIONS
+                    or not all(isinstance(v, float) and math.isfinite(v)
+                               for v in vector)):
                 # Poisoned/corrupt entry: evict, never serve.
                 del self._entries[key]
                 return None
@@ -90,7 +104,9 @@ class _EmbeddingCache:
             return list(vector)
 
     def put(self, key: str, vector: List[float]) -> None:
-        if len(vector) != EMBEDDING_DIMENSIONS:
+        if (len(vector) != EMBEDDING_DIMENSIONS
+                or not all(isinstance(v, float) and math.isfinite(v)
+                           for v in vector)):
             return
         limit = _cache_max_entries()
         if limit == 0:
@@ -147,14 +163,19 @@ def get_embeddings_batch(texts: List[str]) -> List[List[float]]:
     if uncached_texts:
         try:
             client = get_openai_client()
-            remaining = consume_provider_call()
+            remaining = consume_provider_call(
+                cost_units=estimate_text_cost(*uncached_texts))
             kwargs = {}
             if remaining is not None:
                 kwargs["timeout"] = max(1.0, min(remaining, 120.0))
             response = client.embeddings.create(
                 model=EMBEDDING_MODEL, input=uncached_texts, **kwargs
             )
-            if len(response.data) != len(uncached_texts):
+            model = getattr(response, "model", None)
+            if isinstance(model, str) and model != EMBEDDING_MODEL:
+                raise EmbeddingError("Embedding provider unavailable")
+            if not isinstance(getattr(response, "data", None), list) \
+                    or len(response.data) != len(uncached_texts):
                 raise EmbeddingError("Embedding provider unavailable")
             # Validate indices and vectors before trusting any of them:
             # a malformed/short/non-finite vector must abort grading,
@@ -168,10 +189,17 @@ def get_embeddings_batch(texts: List[str]) -> List[List[float]]:
                     raise EmbeddingError("Embedding provider unavailable")
                 seen_indices.add(index)
                 raw_vector = embedding_data.embedding
-                if len(raw_vector) != EMBEDDING_DIMENSIONS:
+                if (not isinstance(raw_vector, list)
+                        or len(raw_vector) != EMBEDDING_DIMENSIONS
+                        or any(isinstance(v, bool)
+                               or not isinstance(v, (int, float))
+                               for v in raw_vector)):
                     raise EmbeddingError("Embedding provider unavailable")
                 vector = [float(v) for v in raw_vector]
                 if not all(math.isfinite(v) for v in vector):
+                    raise EmbeddingError("Embedding provider unavailable")
+                norm = math.sqrt(sum(v * v for v in vector))
+                if not (0.01 < norm < 100.0):
                     raise EmbeddingError("Embedding provider unavailable")
                 _cache.put(uncached_keys[index], vector)
                 embeddings[uncached_indices[index]] = vector

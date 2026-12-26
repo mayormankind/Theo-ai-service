@@ -1,19 +1,22 @@
 """Bounded upload reading and content sniffing.
 
 Filenames and Content-Type headers are caller-controlled and are never
-trusted: the file kind is decided from magic bytes, images are decoded far
-enough to enforce dimension/pixel caps, and PDFs are page-counted before
-any rendering happens.
+trusted: the file kind is decided from magic bytes, and all parsing of
+the untrusted bytes (PDF structure/text, image decode) happens in a
+rlimited subprocess without secrets in its environment (see
+app/utils/parser_sandbox.py). Images are re-encoded from decoded pixels
+before they reach the provider, so EXIF/GPS metadata and appended
+payloads never leave this service.
 """
 from __future__ import annotations
 
-import io
+import base64
 import logging
-import os
 
 from fastapi import HTTPException, UploadFile
 
 from app.security import max_file_bytes
+from app.utils.parser_sandbox import ParserError, run_parser
 
 logger = logging.getLogger("theograder.ai_service")
 
@@ -63,7 +66,7 @@ async def read_upload_capped(file: UploadFile) -> bytes:
 
 def validate_document(data: bytes, *, allowed: tuple[str, ...] = ("pdf", "jpeg", "png", "webp")) -> str:
     """Return the sniffed kind or raise InvalidUpload. Enforces image
-    dimension/pixel caps and the PDF page cap."""
+    dimension/pixel caps and the PDF page cap, in the parser sandbox."""
     kind = sniff_kind(data)
     if kind is None or kind not in allowed:
         raise InvalidUpload("Unsupported file type. Upload a PDF, JPG, PNG or WebP file.")
@@ -72,37 +75,94 @@ def validate_document(data: bytes, *, allowed: tuple[str, ...] = ("pdf", "jpeg",
         if pages > MAX_PDF_PAGES:
             raise InvalidUpload(f"PDF has too many pages (maximum {MAX_PDF_PAGES}).")
     else:
-        validate_image(data)
+        validate_image(data, expected_kind=kind)
     return kind
 
 
 def pdf_page_count(data: bytes) -> int:
-    import PyPDF2
-
     try:
-        reader = PyPDF2.PdfReader(io.BytesIO(data))
-        if reader.is_encrypted:
-            raise InvalidUpload("Encrypted PDFs are not supported.")
-        return len(reader.pages)
+        result = run_parser("pdf_page_count", data)
+        pages = result["pages"]
+        if not isinstance(pages, int) or isinstance(pages, bool) or pages < 0:
+            raise InvalidUpload("Could not read the PDF file.")
+        return pages
+    except ParserError as exc:
+        raise InvalidUpload(str(exc)) from None
     except InvalidUpload:
         raise
     except Exception:
         raise InvalidUpload("Could not read the PDF file.") from None
 
 
-def validate_image(data: bytes) -> tuple[int, int]:
-    from PIL import Image
-
-    Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+def pdf_geometry(data: bytes, last_page: int) -> list:
+    """[(width_in, height_in), ...] for the first ``last_page`` pages."""
     try:
-        with Image.open(io.BytesIO(data)) as img:
-            width, height = img.size
-            if width > MAX_IMAGE_DIMENSION or height > MAX_IMAGE_DIMENSION:
-                raise InvalidUpload("Image dimensions are too large.")
-            if width * height > MAX_IMAGE_PIXELS:
-                raise InvalidUpload("Image has too many pixels.")
-            img.verify()
+        result = run_parser("pdf_geometry", data, {"last_page": last_page})
+        geometry = []
+        for pair in result["geometry"]:
+            width_in, height_in = float(pair[0]), float(pair[1])
+            if width_in <= 0 or height_in <= 0:
+                raise InvalidUpload("Could not read the PDF file.")
+            geometry.append((width_in, height_in))
+        return geometry
+    except ParserError as exc:
+        raise InvalidUpload(str(exc)) from None
+    except InvalidUpload:
+        raise
+    except Exception:
+        raise InvalidUpload("Could not read the PDF file.") from None
+
+
+def pdf_text(data: bytes, max_chars: int) -> str:
+    """Extracted PDF text, capped. Content-stream expansion is checked
+    in the sandbox before extraction and contained by its rlimits."""
+    try:
+        result = run_parser("pdf_text", data, {"max_chars": max_chars})
+        text = result["text"]
+        if not isinstance(text, str):
+            raise InvalidUpload("Could not read the PDF file.")
+        return text[:max_chars]
+    except ParserError as exc:
+        raise InvalidUpload(str(exc)) from None
+    except InvalidUpload:
+        raise
+    except Exception:
+        raise InvalidUpload("Could not read the PDF file.") from None
+
+
+def validate_image(data: bytes, expected_kind: str | None = None) -> tuple[int, int]:
+    try:
+        result = run_parser("validate_image", data)
+        width, height = int(result["width"]), int(result["height"])
+        fmt = result.get("format")
+        # Magic bytes and the decoder must agree on the kind.
+        if expected_kind is not None and fmt != expected_kind:
+            raise InvalidUpload("Could not read the image file.")
+        if width > MAX_IMAGE_DIMENSION or height > MAX_IMAGE_DIMENSION:
+            raise InvalidUpload("Image dimensions are too large.")
+        if width * height > MAX_IMAGE_PIXELS:
+            raise InvalidUpload("Image has too many pixels.")
         return width, height
+    except ParserError as exc:
+        raise InvalidUpload(str(exc)) from None
+    except InvalidUpload:
+        raise
+    except Exception:
+        raise InvalidUpload("Could not read the image file.") from None
+
+
+def sanitize_image(data: bytes, kind: str) -> bytes:
+    """Re-encoded image bytes with EXIF/metadata stripped (sandbox)."""
+    try:
+        result = run_parser("sanitize_image", data)
+        if result.get("format") != kind:
+            raise InvalidUpload("Could not read the image file.")
+        encoded = base64.b64decode(result["image_b64"], validate=True)
+        if not encoded or sniff_kind(encoded) != kind:
+            raise InvalidUpload("Could not read the image file.")
+        return encoded
+    except ParserError as exc:
+        raise InvalidUpload(str(exc)) from None
     except InvalidUpload:
         raise
     except Exception:

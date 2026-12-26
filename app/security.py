@@ -6,11 +6,17 @@ shared secret in the ``x-theograder-ai-secret`` header.
 
 Fail-closed rules
 -----------------
-* If ``AI_SERVICE_SHARED_SECRET`` is set it must be at least 32 characters
-  and every request must present it (constant-time comparison).
-* If it is missing/short the service refuses all non-health traffic, except
+* If ``AI_SERVICE_SHARED_SECRET`` is set it must be a strong random value
+  (see :func:`secret_strength_ok`) and every request must present it
+  (constant-time comparison, exactly one header).
+* If it is missing/weak the service refuses all non-health traffic, except
   when ``ENVIRONMENT`` is explicitly ``development``/``test``/``local`` and
   the process is not running on Render. Production therefore fails closed.
+* Proxy headers are ignored unless BOTH ``TRUST_PROXY_HEADERS`` (number of
+  trusted appending hops) and ``TRUSTED_PROXY_CIDRS`` (the direct peers
+  allowed to speak for clients) are configured. An empty CIDR list never
+  trusts a proxy header. Uvicorn is also run with ``--no-proxy-headers``
+  so this module is the only place X-Forwarded-For is interpreted.
 """
 from __future__ import annotations
 
@@ -22,6 +28,7 @@ import json
 import logging
 import math
 import os
+import re
 import time
 from collections import OrderedDict, deque
 
@@ -29,16 +36,33 @@ logger = logging.getLogger("theograder.ai_service")
 
 SECRET_HEADER = "x-theograder-ai-secret"
 MIN_SECRET_LENGTH = 32
+MAX_SECRET_LENGTH = 512
 HEALTH_PATHS = {"/", "/health"}
+
+# Route templates that may appear in logs. Anything else is logged as
+# "<unmatched>" so caller-controlled paths (which can contain student
+# identifiers or tokens) never reach log storage.
+KNOWN_PATHS = {
+    "/", "/health", "/segment", "/grade", "/ocr", "/similarity",
+    "/extract/from-text", "/extract/from-document", "/extract-identity",
+    "/docs", "/redoc", "/openapi.json",
+}
+
+
+def safe_path_label(path: str) -> str:
+    return path if path in KNOWN_PATHS else "<unmatched>"
 
 # Defaults are deliberately bounded; every value can be tuned by env var
 # within the hard ceilings enforced in _env_int.
 DEFAULT_MAX_REQUEST_BYTES = 21 * 1024 * 1024  # frontend upload limit is 20 MB
 DEFAULT_MAX_FILE_BYTES = 20 * 1024 * 1024
-DEFAULT_RATE_PER_IP = 120          # requests / minute / client IP
-DEFAULT_RATE_GLOBAL = 600          # authenticated requests / minute
-DEFAULT_MAX_CONCURRENT = 4         # heavy requests in flight
-DEFAULT_REQUEST_TIMEOUT = 180      # seconds
+DEFAULT_RATE_AUTHENTICATED_PER_IP = 120   # requests / minute / client IP
+DEFAULT_RATE_UNAUTHENTICATED_PER_IP = 60  # failed/absent-secret requests
+DEFAULT_RATE_GLOBAL = 600                 # authenticated requests / minute
+DEFAULT_MAX_CONCURRENT = 4                # heavy requests in flight
+DEFAULT_REQUEST_TIMEOUT = 180             # seconds, from request start
+DEFAULT_BODY_READ_TIMEOUT = 30            # seconds to receive the body
+DEFAULT_SLOT_WAIT_TIMEOUT = 2             # seconds waiting for a slot
 
 
 def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
@@ -83,18 +107,41 @@ _PLACEHOLDER_MARKERS = (
     "replace_me", "default-secret", "secret-here",
 )
 
+# Keyboard walks and sequences are guessable even at length.
+_KEYBOARD_ROWS = (
+    "qwertyuiop", "asdfghjkl", "zxcvbnm", "1234567890",
+    "abcdefghijklmnopqrstuvwxyz",
+)
+
+
+def _has_keyboard_or_sequence_run(lowered: str, run: int = 6) -> bool:
+    for row in _KEYBOARD_ROWS:
+        for source in (row, row[::-1]):
+            for start in range(len(source) - run + 1):
+                if source[start:start + run] in lowered:
+                    return True
+    return False
+
 
 def secret_strength_ok(secret: str) -> bool:
-    """Length alone is not strength: a 64-char string of one repeated
-    character, or a documented placeholder, must fail closed. A random
-    hex/base64 secret of 32+ chars passes easily (Shannon entropy of
-    random hex is ~4 bits/char); the bar is set well below that so a
-    properly generated secret is never rejected at rollout."""
-    if len(secret) < MIN_SECRET_LENGTH:
+    """Length alone is not strength. Fail closed on placeholders, repeated
+    units, keyboard/sequence walks, and word phrases (four or more plain
+    alphabetic words joined by separators, with no digits/symbols mixing
+    them up): a shared secret must be machine-generated random, e.g.
+    ``openssl rand -hex 32``. The bar stays well below random hex/base64
+    entropy so a properly generated secret is never rejected at rollout."""
+    if not (MIN_SECRET_LENGTH <= len(secret) <= MAX_SECRET_LENGTH):
         return False
     lowered = secret.lower()
     if any(marker in lowered for marker in _PLACEHOLDER_MARKERS):
         return False
+    if _has_keyboard_or_sequence_run(lowered):
+        return False
+    tokens = [t for t in re.split(r"[^A-Za-z]+", secret) if t]
+    if (sum(1 for t in tokens if len(t) >= 3) >= 4
+            and not any(ch.isdigit() for ch in secret)
+            and sum(len(t) for t in tokens) >= 0.8 * len(secret)):
+        return False  # a phrase, not a random secret
     n = len(secret)
     counts: dict[str, int] = {}
     for ch in secret:
@@ -118,9 +165,12 @@ def configured_secret() -> str | None:
 
 def secret_matches(presented: str | None) -> bool:
     """Constant-time check. Hashing first keeps compare_digest inputs the
-    same length regardless of what the caller sent."""
+    same length regardless of what the caller sent; absurdly long
+    presented values are refused without hashing them."""
     expected = configured_secret()
     if expected is None or not presented:
+        return False
+    if len(presented) > MAX_SECRET_LENGTH:
         return False
     return hmac.compare_digest(
         hashlib.sha256(presented.encode("utf-8")).digest(),
@@ -149,23 +199,39 @@ def allowed_frontend_origin() -> str | None:
 
 
 class _RateLimiter:
-    """In-process sliding-window limiter. The service runs a single worker
-    (see Dockerfile), so in-process state is authoritative for this instance.
-    A multi-instance deployment needs a shared limiter at the platform edge.
+    """In-process sliding-window limiter with separate buckets.
 
-    Memory is hard-bounded: per-IP buckets live in an LRU map capped at
-    RATE_LIMIT_MAX_BUCKETS (default 10000). Expired buckets are pruned
-    periodically and the least-recently-seen bucket is evicted when the cap
-    is hit, so rotating source IPs cannot grow memory without bound. The
-    health endpoint has its own generous per-IP bucket so platform health
-    checks keep working while health-flooding is still braked."""
+    Unauthenticated, authenticated and health traffic have independent
+    per-IP buckets (plus global caps), so an unauthenticated flood from
+    a shared proxy egress address cannot lock out the legitimate
+    secret-holding frontend, and health checks keep working while both
+    are being flooded. The service runs a single worker (see
+    Dockerfile), so in-process state is authoritative for this instance;
+    a multi-instance deployment needs a shared limiter at the edge.
+
+    Memory is hard-bounded: per-IP buckets live in LRU maps capped at
+    RATE_LIMIT_MAX_BUCKETS (default 10000) each, expired buckets are
+    pruned periodically and the least-recently-seen bucket is evicted
+    when a cap is hit, so rotating source IPs cannot grow memory
+    without bound."""
 
     WINDOW = 60.0
+    _STAGES = {
+        # stage -> (bucket map name, env var, default, legacy env var)
+        "unauthenticated": ("_unauth", "RATE_LIMIT_UNAUTHENTICATED_PER_IP_PER_MINUTE",
+                            DEFAULT_RATE_UNAUTHENTICATED_PER_IP, None),
+        "authenticated": ("_auth", "RATE_LIMIT_AUTHENTICATED_PER_IP_PER_MINUTE",
+                          DEFAULT_RATE_AUTHENTICATED_PER_IP,
+                          "RATE_LIMIT_PER_IP_PER_MINUTE"),
+        "health": ("_health", "RATE_LIMIT_HEALTH_PER_IP_PER_MINUTE", 600, None),
+    }
 
     def __init__(self) -> None:
-        self._per_ip: "OrderedDict[str, deque]" = OrderedDict()
+        self._unauth: "OrderedDict[str, deque]" = OrderedDict()
+        self._auth: "OrderedDict[str, deque]" = OrderedDict()
         self._health: "OrderedDict[str, deque]" = OrderedDict()
         self._global: deque = deque()
+        self._global_health: deque = deque()
         self._lock = asyncio.Lock()
         self._checks_since_prune = 0
 
@@ -184,8 +250,6 @@ class _RateLimiter:
         if bucket is not None:
             buckets.move_to_end(client_ip)
             return bucket
-        # New bucket: keep the map bounded by pruning expired entries
-        # first, then evicting least-recently-seen if still at cap.
         if len(buckets) >= self._max_buckets():
             self._prune(buckets, now)
             while len(buckets) >= self._max_buckets():
@@ -194,55 +258,89 @@ class _RateLimiter:
         buckets[client_ip] = bucket
         return bucket
 
+    @staticmethod
+    def _window_allows(bucket: deque, now: float, limit: int) -> bool:
+        while bucket and bucket[0] <= now - _RateLimiter.WINDOW:
+            bucket.popleft()
+        if len(bucket) >= limit:
+            return False
+        bucket.append(now)
+        return True
+
     async def check(self, client_ip: str, *, stage: str) -> bool:
-        """stage="ip" counts the per-IP bucket; stage="global" counts only
-        the global authenticated bucket (so one request is never double
-        counted against its IP); stage="health" counts the health bucket."""
+        """Count one request against a stage bucket. Legacy stage="ip"
+        maps to the unauthenticated bucket."""
+        if stage == "ip":
+            stage = "unauthenticated"
         now = time.monotonic()
         async with self._lock:
             self._checks_since_prune += 1
             if self._checks_since_prune >= 1000:
                 self._checks_since_prune = 0
-                self._prune(self._per_ip, now)
-                self._prune(self._health, now)
-            if stage in ("ip", "health"):
-                if stage == "ip":
-                    buckets, limit = self._per_ip, _env_int(
-                        "RATE_LIMIT_PER_IP_PER_MINUTE",
-                        DEFAULT_RATE_PER_IP, 1, 100000)
-                else:
-                    buckets, limit = self._health, _env_int(
-                        "RATE_LIMIT_HEALTH_PER_IP_PER_MINUTE", 600, 10, 100000)
-                bucket = self._bucket_for(buckets, client_ip, now)
-                while bucket and bucket[0] <= now - self.WINDOW:
-                    bucket.popleft()
-                if len(bucket) >= limit:
+                for attr in ("_unauth", "_auth", "_health"):
+                    self._prune(getattr(self, attr), now)
+            if stage in self._STAGES:
+                attr, env_name, default, legacy = self._STAGES[stage]
+                limit = _env_int(env_name, default, 1, 100000)
+                if legacy and not os.getenv(env_name) and os.getenv(legacy):
+                    limit = _env_int(legacy, default, 1, 100000)
+                bucket = self._bucket_for(getattr(self, attr), client_ip, now)
+                if not self._window_allows(bucket, now, limit):
                     return False
-                bucket.append(now)
+                if stage == "health":
+                    # Global health cap bounds a distributed flood that
+                    # stays under every per-IP limit.
+                    global_limit = _env_int(
+                        "RATE_LIMIT_HEALTH_GLOBAL_PER_MINUTE", 3000, 10, 1000000)
+                    return self._window_allows(
+                        self._global_health, now, global_limit)
                 return True
             if stage == "global":
                 global_limit = _env_int("RATE_LIMIT_GLOBAL_PER_MINUTE",
                                         DEFAULT_RATE_GLOBAL, 1, 100000)
-                while self._global and self._global[0] <= now - self.WINDOW:
-                    self._global.popleft()
-                if len(self._global) >= global_limit:
-                    return False
-                self._global.append(now)
+                return self._window_allows(self._global, now, global_limit)
             return True
 
     def reset(self) -> None:
-        self._per_ip.clear()
+        self._unauth.clear()
+        self._auth.clear()
         self._health.clear()
         self._global.clear()
+        self._global_health.clear()
         self._checks_since_prune = 0
 
     def bucket_count_for_tests(self) -> int:
-        return len(self._per_ip) + len(self._health)
+        return len(self._unauth) + len(self._auth) + len(self._health)
+
+
+class _RateLimitedLogger:
+    """Auth-failure/misconfiguration logging that cannot be turned into
+    a log-flood: at most one line per interval per event, with the
+    suppressed count. Never logs IPs, paths or presented secrets."""
+
+    INTERVAL = 60.0
+
+    def __init__(self) -> None:
+        self._state: dict[str, list] = {}
+
+    def log(self, event: str) -> None:
+        now = time.monotonic()
+        last, suppressed = self._state.get(event, [0.0, 0])
+        if now - last >= self.INTERVAL:
+            logger.warning("%s suppressed=%s", event, suppressed)
+            self._state[event] = [now, 0]
+        else:
+            self._state[event] = [last, suppressed + 1]
+
+    def reset(self) -> None:
+        self._state.clear()
 
 
 _rate_limiter = _RateLimiter()
+_auth_logger = _RateLimitedLogger()
 _semaphore: asyncio.Semaphore | None = None
 _semaphore_limit: int | None = None
+_background_tasks: set = set()
 
 
 def _get_semaphore() -> asyncio.Semaphore:
@@ -257,19 +355,26 @@ def _get_semaphore() -> asyncio.Semaphore:
 def reset_security_state_for_tests() -> None:
     global _semaphore, _semaphore_limit
     _rate_limiter.reset()
+    _auth_logger.reset()
     _semaphore = None
     _semaphore_limit = None
+    try:
+        from app.services.provider import reset_global_provider_cap_for_tests
+
+        reset_global_provider_cap_for_tests()
+    except Exception:
+        pass
 
 
 def _trusted_proxy_hops() -> int:
     """How many appending proxies sit in front of this process.
 
-    Safe default is 0: X-Forwarded-For is ignored entirely and the direct
-    peer address is used, so a caller cannot spoof its rate-limit bucket.
-    Set TRUST_PROXY_HEADERS to the number of trusted appending proxies
-    (e.g. "1" when the platform edge appends the real client IP) only
-    after confirming the platform actually appends rather than forwards
-    the caller-supplied header. Legacy "true"/"yes" means 1 hop."""
+    Safe default is 0: X-Forwarded-For is ignored entirely. Set
+    TRUST_PROXY_HEADERS to the number of trusted appending proxies
+    (e.g. "1" when the platform edge appends the real client IP) AND
+    TRUSTED_PROXY_CIDRS to the peer ranges allowed to speak for clients,
+    only after confirming the platform actually appends rather than
+    forwards the caller-supplied header. Legacy "true"/"yes" means 1."""
     raw = (os.getenv("TRUST_PROXY_HEADERS") or "").strip().lower()
     if raw in {"true", "yes"}:
         return 1
@@ -279,25 +384,50 @@ def _trusted_proxy_hops() -> int:
         return 0
 
 
-def _peer_is_trusted_proxy(peer: str | None) -> bool:
-    """Optional TRUSTED_PROXY_CIDRS (comma-separated): when set, forwarded
-    headers are honoured only if the direct peer is inside one of them."""
+def _trusted_proxy_networks():
+    """Parsed TRUSTED_PROXY_CIDRS, or None when unset/empty/invalid.
+
+    Empty means *no* peer is trusted: configuring hops without CIDRs
+    must not silently trust whoever connects directly."""
     raw = (os.getenv("TRUSTED_PROXY_CIDRS") or "").strip()
     if not raw:
-        return True
-    if not peer:
+        return None
+    networks = []
+    for cidr in raw.split(","):
+        cidr = cidr.strip()
+        if not cidr:
+            return None
+        try:
+            networks.append(ipaddress.ip_network(cidr, strict=False))
+        except ValueError:
+            return None  # one bad entry poisons the config: fail closed
+    return networks or None
+
+
+def proxy_config_valid() -> bool:
+    """True when proxy trust is either off or fully configured."""
+    return _trusted_proxy_hops() == 0 or _trusted_proxy_networks() is not None
+
+
+def _peer_is_trusted_proxy(peer: str | None) -> bool:
+    networks = _trusted_proxy_networks()
+    if networks is None or not peer:
         return False
     try:
         peer_ip = ipaddress.ip_address(peer)
     except ValueError:
         return False
-    for cidr in raw.split(","):
+    for network in networks:
         try:
-            if peer_ip in ipaddress.ip_network(cidr.strip(), strict=False):
+            if peer_ip in network:
                 return True
-        except ValueError:
-            continue
+        except TypeError:
+            continue  # address-family mismatch
     return False
+
+
+_MAX_XFF_BYTES = 8192
+_MAX_XFF_ENTRIES = 32
 
 
 def _client_ip(scope) -> str:
@@ -305,21 +435,35 @@ def _client_ip(scope) -> str:
     peer = client[0] if client else None
     hops = _trusted_proxy_hops()
     if hops and _peer_is_trusted_proxy(peer):
-        for name, value in scope.get("headers", []):
-            if name == b"x-forwarded-for":
-                entries = [e.strip() for e in
-                           value.decode("latin-1").split(",") if e.strip()]
+        # Multiple X-Forwarded-For headers are equivalent to one
+        # comma-joined header, in order; combine all of them or an
+        # attacker could hide entries in a second header.
+        values = [value for name, value in scope.get("headers", [])
+                  if name.lower() == b"x-forwarded-for"]
+        if values and sum(len(v) for v in values) <= _MAX_XFF_BYTES:
+            entries = [e.strip() for v in values
+                       for e in v.decode("latin-1").split(",") if e.strip()]
+            if _MAX_XFF_ENTRIES >= len(entries) >= hops:
                 # Each trusted proxy appends the address it saw, so the
                 # real client is `hops` entries from the right. Entries
-                # further left are caller-supplied and spoofable; the
-                # first entry must never be trusted.
-                if len(entries) >= hops:
-                    candidate = entries[-hops]
-                    try:
-                        return str(ipaddress.ip_address(candidate))
-                    except ValueError:
+                # further left are caller-supplied and spoofable. Every
+                # entry in the trusted tail must be a bare IP; anything
+                # else (ports, zone ids, junk) fails back to the peer.
+                tail = entries[-hops:]
+                parsed = []
+                for entry in tail:
+                    if "%" in entry:
+                        parsed = None
                         break
-                break
+                    try:
+                        parsed.append(ipaddress.ip_address(entry))
+                    except ValueError:
+                        parsed = None
+                        break
+                if parsed:
+                    candidate = parsed[0]
+                    mapped = getattr(candidate, "ipv4_mapped", None)
+                    return str(mapped or candidate)
     return peer or "unknown"
 
 
@@ -337,13 +481,29 @@ async def _send_json(send, status: int, detail: str, extra_headers=None) -> None
     await send({"type": "http.response.body", "body": body})
 
 
-class SecurityMiddleware:
-    """Pure ASGI middleware: auth, rate limits, body cap, concurrency, timeout.
+def _header_values(scope, name: bytes) -> list:
+    return [v for k, v in scope.get("headers", []) if k.lower() == name]
 
-    Order matters: per-IP rate limit first (brute-force brake), then auth,
-    then the global authenticated limit, body-size cap, concurrency slot and
-    finally the request timeout around the downstream app.
-    """
+
+def _cors_headers(scope) -> list:
+    """CORS response headers when the Origin exactly matches the one
+    configured frontend origin; otherwise none. Handled here (not in a
+    separate CORS middleware outside the security layer) so preflight
+    requests are rate-limited like everything else."""
+    origins = _header_values(scope, b"origin")
+    allowed = allowed_frontend_origin()
+    if allowed and len(origins) == 1 and origins[0].decode("latin-1") == allowed:
+        return [
+            (b"access-control-allow-origin", allowed.encode("latin-1")),
+            (b"vary", b"Origin"),
+        ]
+    return []
+
+
+class SecurityMiddleware:
+    """Pure ASGI middleware: auth, rate limits, body cap/deadline,
+    concurrency slot (acquired before the body is read and held until
+    worker threads finish), and an overall deadline from request start."""
 
     def __init__(self, app):
         self.app = app
@@ -353,13 +513,13 @@ class SecurityMiddleware:
             await self.app(scope, receive, send)
             return
 
+        started_at = time.monotonic()
         path = scope.get("path", "")
         method = scope.get("method", "GET")
         client_ip = _client_ip(scope)
+        cors = _cors_headers(scope)
+
         if path in HEALTH_PATHS and method in {"GET", "HEAD"}:
-            # Generous per-IP brake: platform health checks (a few per
-            # minute from a small set of addresses) are unaffected, but
-            # health-flooding is no longer free.
             if not await _rate_limiter.check(client_ip, stage="health"):
                 await _send_json(send, 429, "Too many requests",
                                  [(b"retry-after", b"60")])
@@ -367,127 +527,255 @@ class SecurityMiddleware:
             await self.app(scope, receive, send)
             return
 
-        headers = {k.decode("latin-1").lower(): v.decode("latin-1")
-                   for k, v in scope.get("headers", [])}
-
-        if not await _rate_limiter.check(client_ip, stage="ip"):
-            await _send_json(send, 429, "Too many requests",
-                             [(b"retry-after", b"60")])
-            return
-
-        secret = configured_secret()
-        if secret is None:
-            if not _dev_bypass_allowed():
-                logger.error("ai_service_misconfigured: shared secret missing or too weak")
-                await _send_json(send, 503, "Service unavailable")
+        # CORS preflight: answered here, inside the unauthenticated
+        # rate bucket, only for the one configured origin. A preflight
+        # never authenticates the actual request that follows it.
+        if method == "OPTIONS" and _header_values(scope, b"origin") \
+                and _header_values(scope, b"access-control-request-method"):
+            if not await _rate_limiter.check(client_ip, stage="unauthenticated"):
+                await _send_json(send, 429, "Too many requests",
+                                 [(b"retry-after", b"60")])
                 return
-        elif not secret_matches(headers.get(SECRET_HEADER)):
-            await _send_json(send, 401, "Unauthorized")
+            requested_method = _header_values(
+                scope, b"access-control-request-method")[0].decode("latin-1")
+            requested_headers = {
+                h.strip().lower()
+                for v in _header_values(scope, b"access-control-request-headers")
+                for h in v.decode("latin-1").split(",") if h.strip()
+            }
+            if (not cors or requested_method not in {"GET", "HEAD", "POST"}
+                    or not requested_headers <= {"content-type", SECRET_HEADER}):
+                await _send_json(send, 403, "Forbidden")
+                return
+            headers = cors + [
+                (b"access-control-allow-methods", b"GET, HEAD, POST, OPTIONS"),
+                (b"access-control-allow-headers",
+                 f"Content-Type, {SECRET_HEADER}".encode("latin-1")),
+                (b"access-control-max-age", b"600"),
+                (b"content-length", b"0"),
+                (b"x-content-type-options", b"nosniff"),
+                (b"cache-control", b"no-store"),
+            ]
+            await send({"type": "http.response.start", "status": 204,
+                        "headers": headers})
+            await send({"type": "http.response.body", "body": b""})
             return
 
+        secret_values = _header_values(scope, SECRET_HEADER.encode("latin-1"))
+        presented = (secret_values[0].decode("latin-1")
+                     if len(secret_values) == 1 else None)
+        secret = configured_secret()
+        authenticated = bool(secret) and secret_matches(presented)
+        dev_bypass = secret is None and _dev_bypass_allowed()
+
+        if len(secret_values) > 1 or not (authenticated or dev_bypass):
+            # Failed/absent/duplicate-secret traffic counts against the
+            # unauthenticated bucket only; it cannot exhaust the
+            # authenticated bucket the real frontend uses. The secret
+            # check itself is one hash + constant-time compare, and a
+            # correct secret is never locked out by an attacker's
+            # failures from the same egress address.
+            if not await _rate_limiter.check(client_ip, stage="unauthenticated"):
+                await _send_json(send, 429, "Too many requests",
+                                 [(b"retry-after", b"60")] + cors)
+                return
+            if secret is None and not dev_bypass:
+                _auth_logger.log("ai_service_misconfigured")
+                await _send_json(send, 503, "Service unavailable", cors)
+            elif len(secret_values) > 1:
+                _auth_logger.log("ai_service_auth_failure")
+                await _send_json(send, 400, "Invalid request", cors)
+            else:
+                _auth_logger.log("ai_service_auth_failure")
+                await _send_json(send, 401, "Unauthorized", cors)
+            return
+
+        if not await _rate_limiter.check(client_ip, stage="authenticated"):
+            await _send_json(send, 429, "Too many requests",
+                             [(b"retry-after", b"60")] + cors)
+            return
         if not await _rate_limiter.check(client_ip, stage="global"):
             await _send_json(send, 429, "Too many requests",
-                             [(b"retry-after", b"60")])
+                             [(b"retry-after", b"60")] + cors)
             return
 
-        # Body-size cap, enforced BEFORE the app runs. The whole body is
-        # pre-read here (bounded by the cap) and replayed to the app, so
-        # an oversized chunked body is rejected with 413 and the app can
-        # never process a truncated prefix of it. Buffering is bounded by
-        # MAX_REQUEST_BYTES and every upload path already materialises the
-        # file in memory, so this adds no new unbounded allocation.
+        timeout = _env_int("REQUEST_TIMEOUT_SECONDS",
+                           DEFAULT_REQUEST_TIMEOUT, 1, 900)
+        overall_deadline = started_at + timeout
+
+        # Cheap header validation before taking a heavy slot.
         cap = max_request_bytes()
         declared_lengths = {
             v.decode("latin-1").strip()
-            for k, v in scope.get("headers", [])
-            if k.lower() == b"content-length"
+            for v in _header_values(scope, b"content-length")
         }
         if len(declared_lengths) > 1:
-            await _send_json(send, 400, "Invalid request")
+            await _send_json(send, 400, "Invalid request", cors)
             return
         declared = None
         if declared_lengths:
             try:
                 declared = int(declared_lengths.pop())
             except ValueError:
-                await _send_json(send, 400, "Invalid request")
+                await _send_json(send, 400, "Invalid request", cors)
                 return
             if declared < 0:
-                await _send_json(send, 400, "Invalid request")
+                await _send_json(send, 400, "Invalid request", cors)
                 return
             if declared > cap:
-                await _send_json(send, 413, "Request too large")
+                await _send_json(send, 413, "Request too large", cors)
                 return
 
-        body_chunks: list[bytes] = []
-        received = 0
-        while True:
-            message = await receive()
-            if message.get("type") == "http.disconnect":
-                return
-            if message.get("type") != "http.request":
-                continue
-            chunk = message.get("body", b"")
-            received += len(chunk)
-            if received > cap or (declared is not None and received > declared):
-                await _send_json(send, 413, "Request too large")
-                return
-            if chunk:
-                body_chunks.append(chunk)
-            if not message.get("more_body", False):
-                break
-        body = b"".join(body_chunks)
-        replayed = False
-
-        async def replay_receive():
-            nonlocal replayed
-            if not replayed:
-                replayed = True
-                return {"type": "http.request", "body": body,
-                        "more_body": False}
-            return {"type": "http.disconnect"}
-
+        # Acquire the heavy slot BEFORE reading the body: body buffering
+        # is part of the heavy work, and slow uploads must count against
+        # concurrency (bounded by the body deadline below) instead of
+        # stacking unboundedly in front of the semaphore.
         semaphore = _get_semaphore()
+        slot_wait = _env_int("SLOT_WAIT_TIMEOUT_SECONDS",
+                             DEFAULT_SLOT_WAIT_TIMEOUT, 0, 60)
+        wait_budget = min(float(slot_wait),
+                          max(0.0, overall_deadline - time.monotonic()))
         try:
-            await asyncio.wait_for(semaphore.acquire(), timeout=2.0)
+            if wait_budget <= 0:
+                if semaphore.locked():
+                    raise asyncio.TimeoutError()
+                await semaphore.acquire()
+            else:
+                await asyncio.wait_for(semaphore.acquire(),
+                                       timeout=wait_budget)
         except asyncio.TimeoutError:
             await _send_json(send, 429, "Too many requests",
-                             [(b"retry-after", b"5")])
+                             [(b"retry-after", b"5")] + cors)
             return
 
-        response_started = False
-
-        async def tracking_send(message):
-            nonlocal response_started
-            if message.get("type") == "http.response.start":
-                response_started = True
-                hdrs = list(message.get("headers", []))
-                hdrs.append((b"x-content-type-options", b"nosniff"))
-                hdrs.append((b"cache-control", b"no-store"))
-                message = {**message, "headers": hdrs}
-            await send(message)
-
-        timeout = _env_int("REQUEST_TIMEOUT_SECONDS",
-                           DEFAULT_REQUEST_TIMEOUT, 1, 900)
-        # Per-request provider budget: hard cap on OpenAI calls and a
-        # deadline inside the request timeout, so retry amplification
-        # cannot turn one request into unbounded provider spend and
-        # provider work stops being started once the deadline passes.
         from app.services.provider import ProviderBudget, budget_scope
+        from app.utils.concurrency import (
+            install_registry,
+            pending_futures,
+            reset_registry,
+        )
 
+        # Provider deadline anchored at request start: queue wait and
+        # body read consume the same budget as provider work, with a
+        # small reserve to serialise the response.
+        reserve = min(5.0, timeout * 0.1)
         budget = ProviderBudget(
             max_calls=_env_int("PROVIDER_MAX_CALLS_PER_REQUEST", 80, 1, 1000),
-            deadline_seconds=max(1.0, timeout - 5.0),
+            deadline_at=overall_deadline - reserve,
         )
+        registry, registry_token = install_registry()
+        slot_released = False
+
+        def release_slot() -> None:
+            """Release now, or defer until worker threads really finish
+            so timed-out work stays inside the concurrency cap."""
+            nonlocal slot_released
+            if slot_released:
+                return
+            slot_released = True
+            pending = pending_futures(registry)
+            if not pending:
+                semaphore.release()
+                return
+
+            async def reaper():
+                try:
+                    await asyncio.gather(
+                        *[asyncio.wrap_future(f) for f in pending],
+                        return_exceptions=True,
+                    )
+                finally:
+                    semaphore.release()
+
+            task = asyncio.create_task(reaper())
+            _background_tasks.add(task)
+            task.add_done_callback(_background_tasks.discard)
+
         try:
-            with budget_scope(budget):
-                await asyncio.wait_for(
-                    self.app(scope, replay_receive, tracking_send),
-                    timeout=timeout,
+            # Body read with a hard deadline. The whole body is
+            # pre-read (bounded by the cap) and replayed to the app, so
+            # an oversized chunked body is rejected with 413 and the
+            # app can never process a truncated prefix of it.
+            body_timeout = _env_int("BODY_READ_TIMEOUT_SECONDS",
+                                    DEFAULT_BODY_READ_TIMEOUT, 1, 300)
+            body_deadline = min(started_at + body_timeout, overall_deadline)
+
+            async def read_body():
+                chunks: list[bytes] = []
+                received = 0
+                while True:
+                    message = await receive()
+                    if message.get("type") == "http.disconnect":
+                        return None
+                    if message.get("type") != "http.request":
+                        continue
+                    chunk = message.get("body", b"")
+                    received += len(chunk)
+                    if received > cap or (declared is not None
+                                           and received > declared):
+                        return "too_large"
+                    if chunk:
+                        chunks.append(chunk)
+                    if not message.get("more_body", False):
+                        return b"".join(chunks)
+
+            try:
+                body = await asyncio.wait_for(
+                    read_body(),
+                    timeout=max(0.0, body_deadline - time.monotonic()),
                 )
-        except asyncio.TimeoutError:
-            logger.warning("ai_service_request_timeout path=%s", path)
-            if not response_started:
-                await _send_json(send, 504, "Request timed out")
+            except asyncio.TimeoutError:
+                budget.cancel()
+                await _send_json(send, 408, "Request body timed out", cors)
+                return
+            if body is None:
+                budget.cancel()
+                return  # client disconnected mid-body
+            if body == "too_large":
+                await _send_json(send, 413, "Request too large", cors)
+                return
+
+            replayed = False
+
+            async def replay_receive():
+                nonlocal replayed
+                if not replayed:
+                    replayed = True
+                    return {"type": "http.request", "body": body,
+                            "more_body": False}
+                return {"type": "http.disconnect"}
+
+            response_started = False
+
+            async def tracking_send(message):
+                nonlocal response_started
+                if message.get("type") == "http.response.start":
+                    response_started = True
+                    hdrs = list(message.get("headers", []))
+                    hdrs.append((b"x-content-type-options", b"nosniff"))
+                    hdrs.append((b"cache-control", b"no-store"))
+                    hdrs.extend(cors)
+                    message = {**message, "headers": hdrs}
+                await send(message)
+
+            try:
+                with budget_scope(budget):
+                    await asyncio.wait_for(
+                        self.app(scope, replay_receive, tracking_send),
+                        timeout=max(0.0, overall_deadline - time.monotonic()),
+                    )
+            except asyncio.TimeoutError:
+                # Cooperative cancellation: worker threads cannot be
+                # killed, but no new provider call/render may start,
+                # and the slot is held until they finish (release_slot).
+                budget.cancel()
+                logger.warning("ai_service_request_timeout path=%s",
+                               safe_path_label(path))
+                if not response_started:
+                    await _send_json(send, 504, "Request timed out", cors)
+        except asyncio.CancelledError:
+            budget.cancel()
+            raise
         finally:
-            semaphore.release()
+            reset_registry(registry_token)
+            release_slot()

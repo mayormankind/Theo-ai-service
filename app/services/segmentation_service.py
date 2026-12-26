@@ -6,9 +6,11 @@ import statistics
 from typing import List, Optional, Tuple
 
 from app.models.request_models import sanitise_labels
+from app.models.request_models import is_valid_label
 from app.services.provider import (
     ProviderUnavailable,
     consume_provider_call,
+    estimate_text_cost,
     get_openai_client,
     log_provider_error,
 )
@@ -1188,7 +1190,8 @@ def intelligent_segmentation_fallback(
                 + json.dumps(clean_labels)
             )
         user_parts.append(f"{open_tag}\n{safe_text}\n{close_tag}")
-        remaining = consume_provider_call()
+        remaining = consume_provider_call(
+            cost_units=estimate_text_cost(safe_text, output_token_cap=8192))
         kwargs = {}
         if remaining is not None:
             kwargs["timeout"] = max(1.0, min(remaining, 120.0))
@@ -1204,10 +1207,42 @@ def intelligent_segmentation_fallback(
             max_tokens=8192,
             **kwargs,
         )
-        content = response.choices[0].message.content or ""
-        if len(content) > 400_000:
+        choices = getattr(response, "choices", None)
+        if not isinstance(choices, list) or len(choices) != 1:
+            raise SegmentationError("Segmentation provider unavailable")
+        content = choices[0].message.content
+        if not isinstance(content, str) or len(content) > 400_000:
             raise SegmentationError("Segmentation provider returned too much data")
-        data = json.loads(content)
+
+        def _no_duplicate_keys(pairs):
+            obj = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise ValueError("duplicate key")
+                obj[key] = value
+            return obj
+
+        data = json.loads(
+            content,
+            object_pairs_hook=_no_duplicate_keys,
+            parse_constant=lambda _c: (_ for _ in ()).throw(
+                ValueError("invalid constant")),
+        )
+        if not isinstance(data, dict) or len(data) > 100:
+            raise SegmentationError("Segmentation provider unavailable")
+        # Strict shape: every key a valid label, every value a bounded
+        # string, total bounded. Anything else is a malformed/hostile
+        # model response, not a segmentation to grade from.
+        total_chars = 0
+        for key, value in data.items():
+            if not isinstance(key, str) or not is_valid_label(key):
+                continue  # invented labels are dropped below, never graded
+            if not isinstance(value, str) or len(value) > 200_000:
+                raise SegmentationError("Segmentation provider unavailable")
+            total_chars += len(value)
+            if total_chars > 400_000:
+                raise SegmentationError(
+                    "Segmentation provider returned too much data")
         # Keep only non-empty string answers under recognised labels.
         # "Uncategorized" is never a valid label, and when the rubric
         # labels are known, invented keys are dropped rather than

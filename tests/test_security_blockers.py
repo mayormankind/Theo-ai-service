@@ -16,7 +16,7 @@ from unittest import mock
 
 os.environ.setdefault("ENVIRONMENT", "test")
 os.environ.setdefault(
-    "AI_SERVICE_SHARED_SECRET", "test-secret-value-at-least-32-chars-long"
+    "AI_SERVICE_SHARED_SECRET", "9f2c7a1e4b8d6053f7a2c9e1b4d60853f7a2c9e1b4d6053a7"
 )
 
 from fastapi.testclient import TestClient  # noqa: E402
@@ -233,7 +233,7 @@ class CapTests(SecurityTestCase):
         self.assertEqual(resp.status_code, 400)
 
     def test_pdf_page_cap(self):
-        import PyPDF2
+        import pypdf as PyPDF2
 
         writer = PyPDF2.PdfWriter()
         for _ in range(31):

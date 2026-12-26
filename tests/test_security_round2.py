@@ -16,7 +16,7 @@ from unittest import mock
 
 os.environ.setdefault("ENVIRONMENT", "test")
 os.environ.setdefault(
-    "AI_SERVICE_SHARED_SECRET", "test-secret-value-at-least-32-chars-long"
+    "AI_SERVICE_SHARED_SECRET", "9f2c7a1e4b8d6053f7a2c9e1b4d60853f7a2c9e1b4d6053a7"
 )
 
 from fastapi.testclient import TestClient  # noqa: E402
@@ -202,7 +202,7 @@ class ClientIpTests(unittest.TestCase):
             )
 
     def test_one_trusted_hop_takes_rightmost_not_first(self):
-        with mock.patch.dict(os.environ, {"TRUST_PROXY_HEADERS": "1"}):
+        with mock.patch.dict(os.environ, {"TRUST_PROXY_HEADERS": "1", "TRUSTED_PROXY_CIDRS": "198.51.100.0/24"}):
             # Attacker-supplied first entry must not be trusted; the
             # appending edge proxy adds the real client last.
             self.assertEqual(
@@ -211,7 +211,7 @@ class ClientIpTests(unittest.TestCase):
             )
 
     def test_two_trusted_hops(self):
-        with mock.patch.dict(os.environ, {"TRUST_PROXY_HEADERS": "2"}):
+        with mock.patch.dict(os.environ, {"TRUST_PROXY_HEADERS": "2", "TRUSTED_PROXY_CIDRS": "198.51.100.0/24"}):
             self.assertEqual(
                 security._client_ip(
                     self._scope("6.6.6.6, 203.0.113.7, 10.0.0.1")),
@@ -333,7 +333,7 @@ class OcrBudgetTests(unittest.TestCase):
 
 class PdfRenderingTests(unittest.TestCase):
     def _pdf_bytes(self, pages=3, width=612, height=792):
-        import PyPDF2
+        import pypdf as PyPDF2
 
         writer = PyPDF2.PdfWriter()
         for _ in range(pages):
@@ -345,33 +345,23 @@ class PdfRenderingTests(unittest.TestCase):
     def test_pages_rendered_one_at_a_time(self):
         rendered = []
 
-        def fake_convert(file_bytes, dpi, first_page, last_page, timeout):
-            rendered.append((first_page, last_page))
-            from PIL import Image
+        def fake_render(file_bytes, page, dpi, timeout):
+            rendered.append(page)
+            return b"jpeg-bytes"
 
-            return [Image.new("RGB", (100, 100), "white")]
-
-        with mock.patch.dict("sys.modules", {}):
-            import pdf2image
-
-            with mock.patch.object(pdf2image, "convert_from_bytes",
-                                   fake_convert):
-                pages = list(ocr_service.iter_file_page_images(
-                    self._pdf_bytes(3), "upload.pdf"))
+        with mock.patch.object(ocr_service, "_render_pdf_page", fake_render):
+            pages = list(ocr_service.iter_file_page_images(
+                self._pdf_bytes(3), "upload.pdf"))
         self.assertEqual(len(pages), 3)
-        self.assertEqual(rendered, [(1, 1), (2, 2), (3, 3)])
+        self.assertEqual(rendered, [1, 2, 3])
 
     def test_total_pixel_budget_enforced(self):
-        from PIL import Image
-
-        def fake_convert(file_bytes, dpi, first_page, last_page, timeout):
-            return [Image.new("RGB", (100, 100), "white")]
-
-        import pdf2image
+        def fake_render(file_bytes, page, dpi, timeout):
+            return b"jpeg-bytes"
 
         with mock.patch.object(ocr_service, "MAX_TOTAL_PIXELS", 1_000_000):
-            with mock.patch.object(pdf2image, "convert_from_bytes",
-                                   fake_convert):
+            with mock.patch.object(ocr_service, "_render_pdf_page",
+                                   fake_render):
                 with self.assertRaises(Exception):
                     list(ocr_service.iter_file_page_images(
                         self._pdf_bytes(3), "upload.pdf"))

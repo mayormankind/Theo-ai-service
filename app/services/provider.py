@@ -51,31 +51,138 @@ def log_provider_error(event: str, exc: Exception) -> None:
     """Log only the event and exception class. Exception strings from the
     provider can contain student/rubric/model text and must not be logged."""
     status = getattr(exc, "status_code", None)
+    if not isinstance(status, int) or isinstance(status, bool):
+        status = None
     logger.warning("%s type=%s status=%s", event, type(exc).__name__, status)
 
 
 # ---------------------------------------------------------------------------
-# Per-request provider call budget
+# Provider spend budget: calls, estimated cost, deadline, global cap
 # ---------------------------------------------------------------------------
-# One inbound request must not be able to amplify into unbounded OpenAI
-# spend through retries or many pages. The security middleware installs a
-# budget (max provider calls + deadline) for every request; every provider
-# call site consumes from it before calling. Direct/library callers without
-# a budget installed get a conservative default budget per top-level
-# pipeline via ensure_budget().
+# One inbound request must not amplify into unbounded OpenAI spend through
+# retries or many pages, and call count alone is not spend: one vision call
+# with 4096 output tokens costs far more than one small embedding batch.
+# Every provider call site therefore reserves *estimated cost units*
+# (roughly input tokens + the output-token cap it sets) before calling.
+# The security middleware installs a per-request budget whose deadline is
+# anchored at request start (body read and queue wait included), and a
+# process-wide rolling cap bounds total spend per hour across requests,
+# so rotating callers cannot drain the provider account either. The
+# global cap is in-process (single worker, see Dockerfile); a
+# multi-instance deployment also needs a provider-side spend limit.
 import contextvars
 import threading
 import time as _time
+from collections import deque
 from contextlib import contextmanager
+
+# Defaults sized for the legitimate worst case (30-page OCR + segmentation
+# + embeddings) with headroom, far below unbounded.
+DEFAULT_MAX_COST_UNITS_PER_REQUEST = 400_000
+DEFAULT_GLOBAL_COST_UNITS_PER_HOUR = 4_000_000
+DEFAULT_GLOBAL_CALLS_PER_HOUR = 4_000
+_GLOBAL_WINDOW_SECONDS = 3600.0
+
+
+def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return max(minimum, min(value, maximum))
+
+
+def estimate_text_cost(*texts: str, output_token_cap: int = 0) -> int:
+    """Conservative token estimate: ~4 chars/token plus the output cap
+    the caller sets on the provider call. Never zero for a real call."""
+    chars = sum(len(t or "") for t in texts)
+    return max(1, chars // 4 + max(0, int(output_token_cap)))
+
+
+def estimate_image_cost(image_bytes_len: int = 0,
+                        output_token_cap: int = 4096) -> int:
+    """Vision call estimate: fixed high-detail image token allowance plus
+    output cap. Deliberately not proportional to file bytes, which a
+    caller could inflate or deflate independently of provider billing."""
+    return 2_000 + max(0, int(output_token_cap))
+
+
+class _GlobalProviderCap:
+    """Rolling one-hour process-wide cap on provider calls and cost."""
+
+    def __init__(self) -> None:
+        self._events: deque = deque()  # (monotonic_ts, calls, cost_units)
+        self._calls = 0
+        self._cost = 0
+        self._lock = threading.Lock()
+
+    def _prune(self, now: float) -> None:
+        cutoff = now - _GLOBAL_WINDOW_SECONDS
+        while self._events and self._events[0][0] <= cutoff:
+            _, calls, cost = self._events.popleft()
+            self._calls -= calls
+            self._cost -= cost
+
+    def reserve(self, calls: int, cost_units: int) -> None:
+        now = _time.monotonic()
+        max_cost = _env_int("PROVIDER_GLOBAL_COST_UNITS_PER_HOUR",
+                            DEFAULT_GLOBAL_COST_UNITS_PER_HOUR,
+                            1_000, 1_000_000_000)
+        max_calls = _env_int("PROVIDER_GLOBAL_CALLS_PER_HOUR",
+                             DEFAULT_GLOBAL_CALLS_PER_HOUR, 1, 10_000_000)
+        with self._lock:
+            self._prune(now)
+            if (self._cost + cost_units > max_cost
+                    or self._calls + calls > max_calls):
+                raise ProviderUnavailable(
+                    "AI provider global budget exceeded")
+            self._events.append((now, calls, cost_units))
+            self._calls += calls
+            self._cost += cost_units
+
+    def reset(self) -> None:
+        with self._lock:
+            self._events.clear()
+            self._calls = 0
+            self._cost = 0
+
+
+_global_cap = _GlobalProviderCap()
+
+
+def reset_global_provider_cap_for_tests() -> None:
+    _global_cap.reset()
 
 
 class ProviderBudget:
-    """Thread-safe cap on provider calls and wall-clock deadline."""
+    """Thread-safe per-request cap: calls, estimated cost, deadline.
 
-    def __init__(self, max_calls: int = 80, deadline_seconds: float = 175.0):
+    ``deadline_at`` (monotonic) anchors the deadline at request start so
+    slow body reads and queue waits consume the same budget as provider
+    work. ``cancel()`` is cooperative cancellation for worker threads
+    that cannot be killed: after it, no new provider call or render may
+    start under this budget."""
+
+    def __init__(self, max_calls: int = 80, deadline_seconds: float = 175.0,
+                 max_cost_units: int | None = None,
+                 deadline_at: float | None = None):
         self.max_calls = max(1, int(max_calls))
-        self.deadline = _time.monotonic() + max(0.001, float(deadline_seconds))
+        if deadline_at is not None:
+            self.deadline = float(deadline_at)
+        else:
+            self.deadline = (_time.monotonic()
+                             + max(0.001, float(deadline_seconds)))
+        if max_cost_units is None:
+            max_cost_units = _env_int(
+                "PROVIDER_MAX_COST_UNITS_PER_REQUEST",
+                DEFAULT_MAX_COST_UNITS_PER_REQUEST, 1_000, 100_000_000)
+        self.max_cost_units = max(1, int(max_cost_units))
         self._used = 0
+        self._cost_used = 0
+        self._cancelled = threading.Event()
         self._lock = threading.Lock()
 
     @property
@@ -83,24 +190,49 @@ class ProviderBudget:
         with self._lock:
             return self._used
 
+    @property
+    def cost_used(self) -> int:
+        with self._lock:
+            return self._cost_used
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancelled.is_set()
+
+    def cancel(self) -> None:
+        self._cancelled.set()
+
     def remaining_seconds(self) -> float:
         return self.deadline - _time.monotonic()
 
     def check_deadline(self) -> None:
+        if self._cancelled.is_set():
+            raise ProviderUnavailable("AI provider request cancelled")
         if self.remaining_seconds() <= 0:
             raise ProviderUnavailable("AI provider deadline exceeded")
 
-    def consume(self, calls: int = 1) -> float:
-        """Reserve `calls` provider calls. Returns seconds remaining for
-        use as the per-call provider timeout. Raises ProviderUnavailable
-        when the call cap or deadline is exhausted, before any spend."""
+    def consume(self, calls: int = 1, cost_units: int = 1) -> float:
+        """Reserve provider work before it starts. Returns seconds
+        remaining for use as the per-call provider timeout. Raises
+        ProviderUnavailable when any cap or the deadline is exhausted,
+        before any spend."""
+        calls = max(1, int(calls))
+        cost_units = max(1, int(cost_units))
         with self._lock:
-            if self._used + calls > self.max_calls:
-                raise ProviderUnavailable("AI provider call budget exceeded")
+            if self._cancelled.is_set():
+                raise ProviderUnavailable("AI provider request cancelled")
             remaining = self.remaining_seconds()
             if remaining <= 0:
                 raise ProviderUnavailable("AI provider deadline exceeded")
+            if self._used + calls > self.max_calls:
+                raise ProviderUnavailable("AI provider call budget exceeded")
+            if self._cost_used + cost_units > self.max_cost_units:
+                raise ProviderUnavailable("AI provider cost budget exceeded")
+            # Global cap last-but-before-commit: if it refuses, this
+            # request's budget is not charged for work that never ran.
+            _global_cap.reserve(calls, cost_units)
             self._used += calls
+            self._cost_used += cost_units
             return remaining
 
 
@@ -132,11 +264,14 @@ def ensure_budget(max_calls: int = 80, deadline_seconds: float = 175.0):
                           deadline_seconds=deadline_seconds), True
 
 
-def consume_provider_call(calls: int = 1) -> float | None:
+def consume_provider_call(calls: int = 1,
+                          cost_units: int = 1) -> float | None:
     """Consume from the ambient budget if one is installed. Returns the
     remaining seconds (for per-call timeout), or None when no budget is
-    installed and the caller's own bounds apply."""
+    installed and the caller's own bounds apply. Callers must pass a
+    cost estimate; the default of 1 exists only for legacy call sites
+    and is not a spend bound by itself."""
     budget = current_budget()
     if budget is None:
         return None
-    return budget.consume(calls)
+    return budget.consume(calls, cost_units=cost_units)

@@ -20,10 +20,18 @@ from app.services.provider import (
     consume_provider_call,
     current_budget,
     ensure_budget,
+    estimate_image_cost,
     get_openai_client,
     log_provider_error,
 )
-from app.utils.uploads import MAX_PDF_PAGES, InvalidUpload, pdf_page_count, sniff_kind, validate_image
+from app.utils.uploads import (
+    MAX_PDF_PAGES,
+    InvalidUpload,
+    pdf_geometry,
+    pdf_page_count,
+    sanitize_image,
+    sniff_kind,
+)
 
 # Memory bounds for PDF rendering. Pages are rendered and OCR'd one at a
 # time, so peak memory is one raster, not thirty. Per-page and total pixel
@@ -82,7 +90,8 @@ def extract_page_text(image_bytes: bytes, max_retries: int = 2) -> str:
     attempts = max(1, min(max_retries, 2))
 
     for attempt in range(attempts):
-        remaining = consume_provider_call()  # raises when budget spent
+        remaining = consume_provider_call(
+            cost_units=estimate_image_cost(len(image_bytes)))
         kwargs = {}
         if remaining is not None:
             kwargs["timeout"] = max(1.0, min(remaining, 120.0))
@@ -109,7 +118,16 @@ def extract_page_text(image_bytes: bytes, max_retries: int = 2) -> str:
                 max_tokens=4096,
                 **kwargs,
             )
-            content = response.choices[0].message.content or ""
+            choices = getattr(response, "choices", None)
+            if not isinstance(choices, list) or len(choices) != 1:
+                log_provider_error("ocr_provider_error",
+                                   RuntimeError("malformed response"))
+                return ""
+            content = choices[0].message.content
+            if not isinstance(content, str):
+                log_provider_error("ocr_provider_error",
+                                   RuntimeError("malformed response"))
+                return ""
             return content.strip()[:MAX_OCR_OUTPUT_CHARS_PER_PAGE]
         except ProviderUnavailable:
             raise
@@ -123,6 +141,8 @@ def extract_page_text(image_bytes: bytes, max_retries: int = 2) -> str:
                         log_provider_error("ocr_provider_error", exc)
                         return ""
                 logger.warning("ocr_rate_limited attempt=%s", attempt + 1)
+                if budget is not None and budget.cancelled:
+                    return ""
                 time.sleep(wait_time)
                 continue
             log_provider_error("ocr_provider_error", exc)
@@ -131,23 +151,70 @@ def extract_page_text(image_bytes: bytes, max_retries: int = 2) -> str:
 
 
 def _pdf_page_geometry(file_bytes: bytes, last_page: int):
-    """(width_in, height_in) per page, rejecting absurd page boxes before
-    any rendering happens."""
-    import PyPDF2
+    """(width_in, height_in) per page from the parser sandbox, rejecting
+    absurd page boxes before any rendering happens."""
+    geometry = pdf_geometry(file_bytes, last_page)
+    for width_in, height_in in geometry:
+        if (width_in * RENDER_DPI > MAX_PAGE_DIMENSION_PX
+                or height_in * RENDER_DPI > MAX_PAGE_DIMENSION_PX):
+            raise InvalidUpload("PDF page size is too large.")
+    return geometry
+
+
+def _render_timeout_seconds() -> float:
+    import os
 
     try:
-        reader = PyPDF2.PdfReader(io.BytesIO(file_bytes))
-        geometry = []
-        for page in reader.pages[:last_page]:
-            width_in = float(page.mediabox.width) / 72.0
-            height_in = float(page.mediabox.height) / 72.0
-            if width_in <= 0 or height_in <= 0:
-                raise InvalidUpload("Could not read the PDF file.")
-            if (width_in * RENDER_DPI > MAX_PAGE_DIMENSION_PX
-                    or height_in * RENDER_DPI > MAX_PAGE_DIMENSION_PX):
-                raise InvalidUpload("PDF page size is too large.")
-            geometry.append((width_in, height_in))
-        return geometry
+        return max(5.0, min(float(os.getenv("RENDER_TIMEOUT_SECONDS", "60")), 180.0))
+    except ValueError:
+        return 60.0
+
+
+def _render_total_budget_seconds() -> float:
+    import os
+
+    try:
+        return max(10.0, min(float(os.getenv("RENDER_TOTAL_TIMEOUT_SECONDS", "120")), 600.0))
+    except ValueError:
+        return 120.0
+
+
+# PNG of a 20M-pixel page is bounded well under this; anything larger is
+# a renderer gone wrong and is killed by the capped reader.
+_MAX_RENDER_OUTPUT_BYTES = 80 * 1024 * 1024
+
+
+def _render_pdf_page(file_bytes: bytes, page: int, dpi: int,
+                     timeout: float) -> bytes:
+    """Render one page to JPEG bytes via pdftoppm in a rlimited wrapper
+    subprocess (no pdf2image, no temp files, capped stdout)."""
+    import sys
+
+    from app.utils.parser_sandbox import ParserError, _child_env, run_capped
+
+    env = _child_env({
+        "RENDER_CPU_SECONDS": str(int(timeout) + 5),
+        "RENDER_MEMORY_MB": "1024",
+    })
+    try:
+        png_bytes = run_capped(
+            [sys.executable, "-m", "app.utils.render_worker",
+             str(dpi), str(page)],
+            file_bytes, timeout=timeout,
+            max_output=_MAX_RENDER_OUTPUT_BYTES, env=env,
+        )
+    except ParserError:
+        raise InvalidUpload("Could not read the PDF file.") from None
+    from PIL import Image
+
+    Image.MAX_IMAGE_PIXELS = MAX_PAGE_PIXELS
+    try:
+        with Image.open(io.BytesIO(png_bytes)) as img:
+            if img.width * img.height > MAX_PAGE_PIXELS * 1.05:
+                raise InvalidUpload("PDF page image is too large.")
+            buf = io.BytesIO()
+            img.convert("RGB").save(buf, format="JPEG", quality=88)
+            return buf.getvalue()
     except InvalidUpload:
         raise
     except Exception:
@@ -158,27 +225,32 @@ def iter_file_page_images(file_bytes: bytes, filename: str = "upload.pdf",
                           max_pages: int | None = None):
     """Yield page image bytes one page at a time.
 
-    Rendering page-by-page (instead of converting the whole PDF into a
-    list of rasters) keeps peak memory at one page. A total pixel budget
-    across the document and a per-page pixel cap bound the work; render
-    DPI is reduced for oversized pages rather than allocating a giant
-    raster. The filename is ignored for type decisions; magic bytes
-    decide."""
+    Rendering page-by-page keeps peak memory at one page. Per-page and
+    total pixel budgets, a per-page render deadline, a cumulative render
+    budget and the ambient request deadline/cancellation all bound the
+    work. Uploaded images are re-encoded with EXIF/metadata stripped
+    before they can reach the provider. The filename is ignored for
+    type decisions; magic bytes decide."""
     kind = sniff_kind(file_bytes)
     if kind == "pdf":
-        pages = pdf_page_count(file_bytes)  # raises InvalidUpload if unreadable
+        pages = pdf_page_count(file_bytes)  # sandbox; raises InvalidUpload
         if pages > MAX_PDF_PAGES:
             raise InvalidUpload(f"PDF has too many pages (maximum {MAX_PDF_PAGES}).")
         last_page = min(pages, max_pages) if max_pages else pages
         geometry = _pdf_page_geometry(file_bytes, last_page)
-        from pdf2image import convert_from_bytes
-
         total_pixels = 0
+        render_started = time.monotonic()
         for index, (width_in, height_in) in enumerate(geometry, start=1):
             budget = current_budget()
             if budget is not None:
                 budget.check_deadline()
-            # Scale DPI down so this page fits the per-page pixel cap.
+            render_elapsed = time.monotonic() - render_started
+            render_remaining = _render_total_budget_seconds() - render_elapsed
+            if render_remaining <= 0:
+                raise ProviderUnavailable("PDF render budget exceeded")
+            timeout = min(_render_timeout_seconds(), render_remaining)
+            if budget is not None:
+                timeout = min(timeout, max(0.1, budget.remaining_seconds()))
             dpi = RENDER_DPI
             pixels_at_dpi = width_in * height_in * dpi * dpi
             if pixels_at_dpi > MAX_PAGE_PIXELS:
@@ -187,29 +259,10 @@ def iter_file_page_images(file_bytes: bytes, filename: str = "upload.pdf",
             total_pixels += page_pixels
             if total_pixels > MAX_TOTAL_PIXELS:
                 raise InvalidUpload("PDF has too many pixels to process.")
-            try:
-                images = convert_from_bytes(
-                    file_bytes, dpi=dpi, first_page=index, last_page=index,
-                    timeout=60,
-                )
-            except Exception as exc:
-                logger.warning("pdf_conversion_failed type=%s", type(exc).__name__)
-                raise InvalidUpload("Could not read the PDF file.") from None
-            if not images:
-                raise InvalidUpload("Could not read the PDF file.")
-            img = images[0]
-            try:
-                if img.width * img.height > MAX_PAGE_PIXELS * 1.05:
-                    raise InvalidUpload("PDF page image is too large.")
-                buf = io.BytesIO()
-                img.save(buf, format="JPEG", quality=88)
-                yield buf.getvalue()
-            finally:
-                img.close()
+            yield _render_pdf_page(file_bytes, index, dpi, timeout)
         return
     if kind in _MIME_BY_KIND:
-        validate_image(file_bytes)
-        yield file_bytes
+        yield sanitize_image(file_bytes, kind)
         return
     raise InvalidUpload("Unsupported file type. Upload a PDF, JPG, PNG or WebP file.")
 

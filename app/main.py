@@ -12,21 +12,20 @@ import logging
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 load_dotenv()
 
 from app.models.request_models import SegmentRequest
+from app.utils.concurrency import run_heavy_sync
 from app.routes import grading, ocr, rubric_extraction, similarity
 from app.routes.identity import router as identity_router
 from app.security import (
-    SECRET_HEADER,
     SecurityMiddleware,
-    allowed_frontend_origin,
     docs_enabled,
+    proxy_config_valid,
+    safe_path_label,
 )
 from app.services.segmentation_service import SegmentationError, segment_answers
 
@@ -54,24 +53,21 @@ async def validation_handler(request: Request, exc: RequestValidationError):
 @app.exception_handler(Exception)
 async def unhandled_handler(request: Request, exc: Exception):
     # Never leak tracebacks, provider messages or submitted content.
-    logger.error("unhandled_error type=%s path=%s", type(exc).__name__, request.url.path)
+    logger.error("unhandled_error type=%s path=%s", type(exc).__name__,
+                 safe_path_label(request.url.path))
     return JSONResponse(status_code=500, content={"detail": "Internal server error"})
 
 
-# Added first = innermost. CORS (if configured) wraps it so preflight
-# requests are answered before auth; actual requests still need the secret.
+# Security is the outermost (only) middleware: it also answers CORS
+# preflight for the one configured origin, inside the unauthenticated
+# rate bucket, so preflight cannot bypass rate limiting. Actual
+# requests still need the secret; CORS never authenticates.
 app.add_middleware(SecurityMiddleware)
 
-_origin = allowed_frontend_origin()
-if _origin:
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=[_origin],
-        allow_credentials=False,
-        allow_methods=["GET", "HEAD", "POST", "OPTIONS"],
-        allow_headers=["Content-Type", SECRET_HEADER],
-        max_age=600,
-    )
+if not proxy_config_valid():
+    logger.error(
+        "proxy_config_invalid: TRUST_PROXY_HEADERS is set without valid "
+        "TRUSTED_PROXY_CIDRS; forwarded headers will be ignored")
 
 app.include_router(ocr.router, tags=["OCR"])
 app.include_router(similarity.router, tags=["Similarity"])
@@ -101,7 +97,7 @@ async def segment_endpoint(req: SegmentRequest):
     segmentation, which is far more accurate and fully deterministic.
     """
     try:
-        segments = await run_in_threadpool(
+        segments = await run_heavy_sync(
             segment_answers, req.raw_text, expected_labels=req.expected_labels
         )
     except SegmentationError:

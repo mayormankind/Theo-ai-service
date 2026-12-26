@@ -4,7 +4,6 @@ from typing import Optional, List
 import json
 import math
 import re
-from fastapi.concurrency import run_in_threadpool
 
 from app.models.response_models import (
     GradeResponse,
@@ -22,6 +21,7 @@ from app.services.embeddings import EmbeddingError
 from app.services.scoring_service import calculate_similarity, calculate_final_score
 from app.services.provider import ProviderUnavailable
 from app.utils.text_preprocessing import extract_student_id, clean_ocr_output
+from app.utils.concurrency import run_heavy_sync
 from app.utils.uploads import InvalidUpload, read_upload_capped, safe_filename, validate_document
 
 router = APIRouter()
@@ -47,6 +47,13 @@ def normalize_question_label(s: str) -> str:
     s = _QUESTION_PREFIX_RE.sub('', s)
     s = re.sub(r'[\s\.\(\)]', '', s)
     return s
+
+
+def _clean_and_identify(text: str):
+    """OCR cleanup + matric extraction in a worker thread: both scan
+    up to 200k chars and must never run on the event loop."""
+    raw_text = clean_ocr_output(text)
+    return raw_text, extract_student_id(raw_text)
 
 
 @router.post("/grade", response_model=GradeResponse)
@@ -148,21 +155,21 @@ async def grade_endpoint(
     # Use pre-extracted text if provided, 
     # otherwise run OCR on the file
     if extracted_text and extracted_text.strip():
-        raw_text = clean_ocr_output(extracted_text.strip())
-        student_id = extract_student_id(raw_text)
+        raw_text, student_id = await run_heavy_sync(
+            _clean_and_identify, extracted_text.strip())
     elif file:
         image_bytes = await read_upload_capped(file)
         try:
-            kind = await run_in_threadpool(validate_document, image_bytes)
-            ocr_result = await run_in_threadpool(
+            kind = await run_heavy_sync(validate_document, image_bytes)
+            ocr_result = await run_heavy_sync(
                 extract_text_hybrid, image_bytes, safe_filename(kind)
             )
         except InvalidUpload as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         except ProviderUnavailable:
             raise HTTPException(status_code=503, detail="OCR provider unavailable")
-        raw_text = clean_ocr_output(ocr_result.get("extracted_text", ""))
-        student_id = extract_student_id(raw_text)
+        raw_text, student_id = await run_heavy_sync(
+            _clean_and_identify, ocr_result.get("extracted_text", ""))
     else:
         raise HTTPException(
             status_code=400,
@@ -186,7 +193,7 @@ async def grade_endpoint(
     expected_labels = sanitise_labels(
         [normalize_question_label(k) for k in rubric_data.keys()])
     try:
-        segmented_answers, segmentation_warnings = await run_in_threadpool(
+        segmented_answers, segmentation_warnings = await run_heavy_sync(
             segment_answers_with_warnings, raw_text, expected_labels=expected_labels
         )
     except SegmentationError:
@@ -222,7 +229,8 @@ async def grade_endpoint(
     # "NUMBERS OF THE ANSWERS" header block. Combined with segment presence
     # below, this distinguishes "did not attempt" from "attempted but the
     # answer could not be located".
-    attempted_labels = set(extract_attempted_labels(raw_text))
+    attempted_labels = set(await run_heavy_sync(
+        extract_attempted_labels, raw_text))
     # Sub-part attempts ("1a") count for their parent question ("1").
     attempted_parents = {
         re.sub(r'[a-z]+$', '', label) for label in attempted_labels
@@ -320,15 +328,15 @@ async def grade_endpoint(
         # If the embedding provider fails, abort the whole request with 503
         # rather than letting a zero-vector silently score the student 0.
         try:
-            student_emb = (await run_in_threadpool(get_embeddings, [clean_student_answer]))[0]
-            rubric_embs = await run_in_threadpool(get_embeddings, rubric_texts)
+            student_emb = (await run_heavy_sync(get_embeddings, [clean_student_answer]))[0]
+            rubric_embs = await run_heavy_sync(get_embeddings, rubric_texts)
         except EmbeddingError:
             raise HTTPException(
                 status_code=503,
                 detail="Embedding provider unavailable — script not graded"
             )
 
-        similarities = await run_in_threadpool(calculate_similarity, student_emb, rubric_embs)
+        similarities = await run_heavy_sync(calculate_similarity, student_emb, rubric_embs)
         final_score, confidence = calculate_final_score(
             similarities,
             rubric_weights,

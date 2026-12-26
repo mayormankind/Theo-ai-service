@@ -1,8 +1,8 @@
 # src/ai-service/app/routes/similarity.py
 from fastapi import APIRouter, HTTPException
-from fastapi.concurrency import run_in_threadpool
 
 from app.models.request_models import SimilarityRequest
+from app.utils.concurrency import run_heavy_sync
 from app.services.embedding_service import get_embeddings
 from app.services.embeddings import EmbeddingError
 from app.services.scoring_service import calculate_similarity
@@ -23,8 +23,8 @@ async def similarity_endpoint(req: SimilarityRequest):
     if not clean_rubrics:
         return {"similarities": []}
     try:
-        student_emb = (await run_in_threadpool(get_embeddings, [student_answer]))[0]
-        rubric_embs = await run_in_threadpool(get_embeddings, clean_rubrics)
+        student_emb = (await run_heavy_sync(get_embeddings, [student_answer]))[0]
+        rubric_embs = await run_heavy_sync(get_embeddings, clean_rubrics)
     except EmbeddingError:
         raise HTTPException(status_code=503, detail="Embedding provider unavailable")
     similarities = calculate_similarity(student_emb, rubric_embs)

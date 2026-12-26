@@ -9,9 +9,9 @@ form data (field ``file``), like /ocr. The response no longer includes a
 import logging
 
 from fastapi import APIRouter, File, HTTPException, UploadFile
-from fastapi.concurrency import run_in_threadpool
 
 from app.services.ocr_service import extract_page_text, process_file_to_images
+from app.utils.concurrency import run_heavy_sync
 from app.services.provider import ProviderUnavailable
 from app.utils.matric import (
     extract_matric as _canonical_extract,
@@ -56,11 +56,11 @@ def _extract_identity_sync(file_bytes: bytes, filename: str) -> dict:
 async def extract_identity(file: UploadFile = File(...)):
     contents = await read_upload_capped(file)
     try:
-        kind = await run_in_threadpool(validate_document, contents)
+        kind = await run_heavy_sync(validate_document, contents)
     except InvalidUpload as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     try:
-        return await run_in_threadpool(
+        return await run_heavy_sync(
             _extract_identity_sync, contents, safe_filename(kind)
         )
     except ProviderUnavailable:

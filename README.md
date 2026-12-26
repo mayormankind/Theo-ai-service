@@ -271,13 +271,16 @@ shared secret.
 
 - Every non-health endpoint requires header `x-theograder-ai-secret`
   matching `AI_SERVICE_SHARED_SECRET` (minimum 32 characters, constant-time
-  comparison). Length alone is not accepted: repeated-character,
-  short-period and placeholder secrets also fail closed. In production a
+  comparison, exactly one header — duplicates are rejected). Length alone
+  is not accepted: repeated-character, short-period, placeholder, word
+  phrase and keyboard-walk secrets also fail closed. In production a
   missing/weak secret fails closed with 503; a wrong secret gets 401.
   Local development may omit it only with `ENVIRONMENT=development`.
-  Generate the secret randomly (for example 32+ bytes hex/base64).
+  Generate the secret randomly (`openssl rand -hex 32`).
 - No CORS by default. Setting `FRONTEND_ORIGIN` to one exact HTTPS origin
-  enables CORS for that origin only, without credentials.
+  enables CORS for that origin only, without credentials. Preflight is
+  answered inside the security middleware under the unauthenticated rate
+  limit; it never authenticates the actual request.
 - No endpoint fetches a caller-supplied URL. `POST /ocr-from-url` was
   removed and `POST /extract-identity` now takes a multipart `file`
   instead of JSON `{url}` (and no longer returns a `raw_text` excerpt).
@@ -289,28 +292,46 @@ shared secret.
   bodies without `Content-Length`) are counted and rejected with 413
   **before** the application runs, so truncated data is never processed.
   PDFs are rendered and OCR'd one page at a time under per-page and total
-  pixel budgets. Text, rubric, question, batch and label counts are
+  pixel budgets, per-page render deadlines and a cumulative render
+  budget. PDF/image parsing runs in a subprocess with CPU/memory/file
+  rlimits and no secrets in its environment; PDF content-stream size is
+  bounded before text extraction expands it. Uploaded images are
+  re-encoded from decoded pixels (EXIF/GPS/metadata stripped) before
+  reaching the provider. Text, rubric, question, batch and label counts are
   bounded; question labels must match a strict grammar
   (`1`, `2a`, `3.b`) and travel to the model as JSON data, never inside
   the system prompt.
-- Per-IP, global and health rate limits, a concurrency semaphore and a
-  request timeout apply. Rate-limiter memory is hard-bounded (LRU buckets
-  with TTL pruning). `X-Forwarded-For` is **ignored by default**; set
-  `TRUST_PROXY_HEADERS` to the number of trusted appending proxies (for
-  example `1`) only after confirming the platform edge appends the real
-  client IP — the client address is then taken that many entries from the
-  right, never the spoofable first entry. `TRUSTED_PROXY_CIDRS` can
-  further restrict which peers may supply forwarded headers. Tune with
-  the env vars in `app/security.py` if a legitimate batch hits them.
-- Every request carries a provider budget
-  (`PROVIDER_MAX_CALLS_PER_REQUEST`, default 80, plus a deadline inside
-  the request timeout). OCR retries are capped at two attempts per page
-  and 40 provider calls per pipeline, so one request cannot amplify into
-  unbounded OpenAI spend. This complements, and does not replace, the
-  hard OpenAI project budget in the rollout checklist.
+- Unauthenticated, authenticated and health traffic have **separate**
+  per-IP rate buckets (plus global caps), so an unauthenticated flood
+  from a shared egress address cannot lock out the secret-holding
+  frontend. Rate-limiter memory is hard-bounded (LRU buckets with TTL
+  pruning). The concurrency slot is acquired **before** the body is read,
+  the body has its own read deadline, the overall deadline runs from
+  request start, and a timed-out request keeps its slot until its worker
+  threads actually finish. `X-Forwarded-For` is **ignored by default**
+  and uvicorn runs with `--no-proxy-headers`. Trusting it requires
+  **both** `TRUST_PROXY_HEADERS` (number of trusted appending hops) and
+  `TRUSTED_PROXY_CIDRS` (peer ranges allowed to speak for clients);
+  empty CIDRs never trust forwarded headers. Set them only after
+  verifying live that the platform edge appends the real client IP —
+  the address is then taken that many entries from the right across all
+  `X-Forwarded-For` headers, never the spoofable first entry. Tune with
+  the env vars in `.env.example` if a legitimate batch hits them.
+- Every request carries a provider budget: call cap
+  (`PROVIDER_MAX_CALLS_PER_REQUEST`, default 80), estimated cost cap
+  (`PROVIDER_MAX_COST_UNITS_PER_REQUEST`, ~tokens including output caps)
+  and a deadline anchored at request start. A process-wide rolling
+  hourly cap (`PROVIDER_GLOBAL_COST_UNITS_PER_HOUR` /
+  `PROVIDER_GLOBAL_CALLS_PER_HOUR`) bounds total spend across callers.
+  OCR retries are capped at two attempts per page and 40 provider calls
+  per pipeline. This complements, and does not replace, the hard OpenAI
+  project budget in the rollout checklist.
 - Errors are generic and logs never contain student text, rubric text,
-  model output, provider messages or tracebacks. The embedding cache is
-  in-memory only, keyed by SHA-256 hashes, size-bounded with a TTL.
+  model output, provider messages, caller-controlled paths or tracebacks;
+  auth-failure logging is rate-limited. The embedding cache is in-memory
+  only, keyed by per-process keyed hashes, size-bounded with a TTL.
+  Model output is strictly validated (single JSON object, no duplicate
+  keys, typed bounded fields) before use.
 - Untrusted document/script text is wrapped in a per-request nonce
   delimiter in prompts and the model is told to treat it as data, never
   instructions. Identity extraction returns only a canonical matric
@@ -342,6 +363,12 @@ shared secret.
    end to end. Confirm unauthenticated calls return 401.
 6. Only then re-enable Render `autoDeploy` if desired, and watch OpenAI
    usage/alerts and Render logs (status codes only) for the first batch.
+7. Platform gates before calling this done: verify Render proxy
+   behaviour live before setting `TRUST_PROXY_HEADERS` +
+   `TRUSTED_PROXY_CIDRS`; pin the Docker base image by digest once CI
+   can resolve/verify it; keep the OpenAI project spend cap set (the
+   in-process global cap is per-instance); CI workflow changes need a
+   token with workflow scope.
 
 
 ## Project layout

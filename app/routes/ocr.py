@@ -10,9 +10,9 @@ service fetches a caller-supplied URL.
 import logging
 
 from fastapi import APIRouter, File, HTTPException, UploadFile
-from fastapi.concurrency import run_in_threadpool
 
 from app.services.ocr_service import extract_text_hybrid
+from app.utils.concurrency import run_heavy_sync
 from app.services.provider import ProviderUnavailable
 from app.utils.uploads import InvalidUpload, read_upload_capped, safe_filename, validate_document
 
@@ -25,11 +25,11 @@ async def ocr_endpoint(file: UploadFile = File(...)):
     """Accepts an image or PDF upload and returns extracted raw text."""
     contents = await read_upload_capped(file)
     try:
-        kind = await run_in_threadpool(validate_document, contents)
+        kind = await run_heavy_sync(validate_document, contents)
     except InvalidUpload as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     try:
-        return await run_in_threadpool(
+        return await run_heavy_sync(
             extract_text_hybrid, contents, safe_filename(kind)
         )
     except ProviderUnavailable:
