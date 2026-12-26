@@ -47,3 +47,8 @@ class GradeResponse(BaseModel):
     questions: List[QuestionResult]
     segmentation_warnings: List[SegmentationWarning] = []
     ocr_warnings: List[OcrWarning] = []
+    # Additive top-level signal (older frontends ignore it): True when
+    # any question needs review or any warning list is non-empty, so a
+    # caller that only checks one field cannot persist a clean grade
+    # over an OCR/segmentation/embedding warning.
+    needs_review: bool = False

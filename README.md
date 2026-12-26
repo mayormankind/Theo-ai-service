@@ -169,13 +169,14 @@ Field names below are illustrative of the current response model; use `app/model
     }
   ],
   "segmentation_warnings": [],
-  "ocr_warnings": []
+  "ocr_warnings": [],
+  "needs_review": false
 }
 ```
 
 Retryable provider or segmentation failures return an error response rather than a successful all-zero grade. Invalid rubric input should be treated as a client/input error, not retried blindly.
 
-OCR truncation (provider output-token cap or the per-page/total char caps), a failed page, and `[illegible]` passages are returned in `ocr_warnings` (and as whole-script `segmentation_warnings`) and set `needs_review` on **every** question, because the page-to-question mapping is unknown: a partially transcribed script is never a silent clean grade. The `/ocr` response carries the same `warnings`, `needs_review` and `truncated` fields. An answer longer than the 6000-char embedding cap is scored on its prefix only and flagged `embedding_input_truncated` with `needs_review`; `/similarity` reports `truncated_inputs`/`needs_review` likewise.
+OCR truncation (any non-`stop` provider `finish_reason` -- `length`, `content_filter`, `tool_calls`, missing or unknown -- or the per-page/total char caps), a failed page, and `[illegible]` passages are returned in `ocr_warnings` (and as whole-script `segmentation_warnings`), set `needs_review` on **every** question and on the top-level response, because the page-to-question mapping is unknown: a partially transcribed script is never a silent clean grade. The `/ocr` response carries the same `warnings`, `needs_review` and `truncated` fields; a caller that OCRs first should pass those warnings back to `/grade` as the optional `ocr_warnings` form field (JSON list) so they survive to the grade response. Rubric extraction and the segmentation fallback likewise reject any non-`stop` finish reason instead of accepting partial output, and identity extraction returns no matric from a truncated page. An answer longer than the 6000-char embedding cap is scored on its prefix only and flagged `embedding_input_truncated` with `needs_review`; `/similarity` reports `truncated_inputs`/`needs_review` likewise.
 
 ## Tech stack
 

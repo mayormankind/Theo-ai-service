@@ -35,7 +35,20 @@ _KIND_BY_MAGIC = (
 
 
 class InvalidUpload(ValueError):
-    """Caller supplied a file we will not process. Message is safe to show."""
+    """Caller supplied a file we will not process. Message is safe to show.
+
+    ``status_code`` is 503 for retryable parser timeouts/resource
+    failures and 400 for a genuinely unreadable upload."""
+
+    def __init__(self, message: str, *, status_code: int = 400):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _from_parser_error(exc: ParserError) -> InvalidUpload:
+    return InvalidUpload(
+        str(exc), status_code=503 if getattr(exc, "retryable", False)
+        else 400)
 
 
 def sniff_kind(data: bytes) -> str | None:
@@ -90,7 +103,7 @@ def pdf_page_count(data: bytes) -> int:
             raise InvalidUpload("Could not read the PDF file.")
         return pages
     except ParserError as exc:
-        raise InvalidUpload(str(exc)) from None
+        raise _from_parser_error(exc) from None
     except InvalidUpload:
         raise
     except Exception:
@@ -119,7 +132,7 @@ def pdf_geometry(data: bytes, last_page: int) -> list:
             geometry.append((width_in, height_in))
         return geometry
     except ParserError as exc:
-        raise InvalidUpload(str(exc)) from None
+        raise _from_parser_error(exc) from None
     except InvalidUpload:
         raise
     except Exception:
@@ -134,9 +147,15 @@ def pdf_text(data: bytes, max_chars: int) -> str:
         text = result["text"]
         if not isinstance(text, str):
             raise InvalidUpload("Could not read the PDF file.")
-        return text[:max_chars]
+        if result.get("truncated") or len(text) > max_chars:
+            # A truncated marking scheme would extract a partial
+            # rubric silently; refuse instead.
+            raise InvalidUpload(
+                "The document text is too long to extract a rubric "
+                "from; please split it or paste the text.")
+        return text
     except ParserError as exc:
-        raise InvalidUpload(str(exc)) from None
+        raise _from_parser_error(exc) from None
     except InvalidUpload:
         raise
     except Exception:
@@ -157,7 +176,7 @@ def validate_image(data: bytes, expected_kind: str | None = None) -> tuple[int, 
             raise InvalidUpload("Image has too many pixels.")
         return width, height
     except ParserError as exc:
-        raise InvalidUpload(str(exc)) from None
+        raise _from_parser_error(exc) from None
     except InvalidUpload:
         raise
     except Exception:
@@ -175,7 +194,7 @@ def sanitize_image(data: bytes, kind: str) -> bytes:
             raise InvalidUpload("Could not read the image file.")
         return encoded
     except ParserError as exc:
-        raise InvalidUpload(str(exc)) from None
+        raise _from_parser_error(exc) from None
     except InvalidUpload:
         raise
     except Exception:

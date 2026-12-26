@@ -143,24 +143,65 @@ def op_pdf_page_count(data: bytes, args: dict) -> dict:
     return {"pages": pages}
 
 
-def _box_dimensions_in(page, key: str):
+def _inherited(page, key: str):
+    """Raw value for an inheritable page attribute, walking /Parent.
+
+    /MediaBox, /CropBox and /Rotate are inheritable in the PDF page
+    tree: a valid file may declare them only on a Pages node, and
+    reading page.get() alone rejected such files (or budgeted the
+    wrong box). Bounded walk with a cycle guard; the raw value is
+    returned uninterpreted so NaN/huge boxes stay visible."""
+    node = page
+    seen = set()
+    for _ in range(16):
+        if node is None or id(node) in seen:
+            return None
+        seen.add(id(node))
+        try:
+            value = node.get(key)
+        except Exception:
+            return None
+        if value is not None:
+            return value
+        try:
+            parent = node.get("/Parent")
+            node = parent.get_object() if parent is not None else None
+        except Exception:
+            return None
+    return None
+
+
+def _box_dimensions_in(page, key: str, user_unit: float = 1.0):
     """(width_in, height_in) for a raw PDF box array, or None if absent.
 
-    Reads the raw /MediaBox//CropBox array instead of pypdf's
-    mediabox/cropbox properties: those silently fall back (cropbox ->
-    mediabox) when a value fails to parse, which would hide a declared
-    NaN/huge CropBox from the pixel budget while the renderer still
-    sees it. NaN comparisons are all False, so finite checks come first
-    here and again in the parent (defence in depth); a NaN box
-    previously reached the parent's dpi maths as a 500."""
-    raw = page.get(key)
+    Reads the raw (inherited) /MediaBox//CropBox array instead of
+    pypdf's mediabox/cropbox properties: those silently fall back
+    (cropbox -> mediabox) when a value fails to parse, which would
+    hide a declared NaN/huge CropBox from the pixel budget while the
+    renderer still sees it. NaN comparisons are all False, so finite
+    checks come first here and again in the parent (defence in
+    depth); a NaN box previously reached the parent's dpi maths as a
+    500. /UserUnit scales the default user space, so it scales the
+    budgeted size too."""
+    raw = _inherited(page, key)
     if raw is None:
         return None
-    values = [float(v) for v in raw.get_object()]
+    values = []
+    for item in raw.get_object():
+        if hasattr(item, "get_object"):
+            item = item.get_object()
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            # pypdf NumberObject/FloatObject subclass int/float; a
+            # string/name element is a malformed box, not a size.
+            try:
+                item = float(item)
+            except Exception:
+                raise WorkerError("Could not read the PDF file.") from None
+        values.append(float(item))
     if len(values) != 4 or not all(math.isfinite(v) for v in values):
         raise WorkerError("Could not read the PDF file.")
-    width_in = abs(values[2] - values[0]) / 72.0
-    height_in = abs(values[3] - values[1]) / 72.0
+    width_in = abs(values[2] - values[0]) * user_unit / 72.0
+    height_in = abs(values[3] - values[1]) * user_unit / 72.0
     if not (math.isfinite(width_in) and math.isfinite(height_in)):
         raise WorkerError("Could not read the PDF file.")
     if width_in <= 0 or height_in <= 0:
@@ -168,6 +209,21 @@ def _box_dimensions_in(page, key: str):
     if width_in > MAX_PAGE_DIMENSION_IN or height_in > MAX_PAGE_DIMENSION_IN:
         raise WorkerError("PDF page size is too large.")
     return width_in, height_in
+
+
+def _user_unit(page) -> float:
+    raw = page.get("/UserUnit")
+    if raw is None:
+        return 1.0
+    try:
+        if hasattr(raw, "get_object"):
+            raw = raw.get_object()
+        value = float(raw)
+    except Exception:
+        raise WorkerError("Could not read the PDF file.") from None
+    if not math.isfinite(value) or value <= 0 or value > 1000:
+        raise WorkerError("Could not read the PDF file.")
+    return value
 
 
 def op_pdf_geometry(data: bytes, args: dict) -> dict:
@@ -182,20 +238,40 @@ def op_pdf_geometry(data: bytes, args: dict) -> dict:
             # Budget BOTH boxes and take the larger dimension each way:
             # the renderer uses CropBox, other tools MediaBox, and a
             # mismatch must not smuggle an oversized raster past the cap.
-            media = _box_dimensions_in(page, "/MediaBox")
+            user_unit = _user_unit(page)
+            media = _box_dimensions_in(page, "/MediaBox", user_unit)
             if media is None:
                 raise WorkerError("Could not read the PDF file.")
             media_w, media_h = media
-            crop = _box_dimensions_in(page, "/CropBox")
+            crop = _box_dimensions_in(page, "/CropBox", user_unit)
             crop_w, crop_h = crop if crop is not None else media
             width_in = max(media_w, crop_w)
             height_in = max(media_h, crop_h)
             try:
-                rotation = int(page.get("/Rotate") or 0) % 360
+                raw_rotation = _inherited(page, "/Rotate")
+                if hasattr(raw_rotation, "get_object"):
+                    raw_rotation = raw_rotation.get_object()
+                rotation = float(raw_rotation or 0) % 360
+                if not math.isfinite(rotation):
+                    raise ValueError("rotation")
+            except WorkerError:
+                raise
             except Exception:
-                rotation = 0
+                raise WorkerError("Could not read the PDF file.") from None
             if rotation in (90, 270):
                 width_in, height_in = height_in, width_in
+            elif rotation not in (0, 180):
+                # Non-right-angle rotation: budget the axis-aligned
+                # bounding box the renderer would produce.
+                radians = math.radians(rotation)
+                cos_r, sin_r = abs(math.cos(radians)), abs(math.sin(radians))
+                width_in, height_in = (
+                    width_in * cos_r + height_in * sin_r,
+                    width_in * sin_r + height_in * cos_r,
+                )
+                if (width_in > MAX_PAGE_DIMENSION_IN
+                        or height_in > MAX_PAGE_DIMENSION_IN):
+                    raise WorkerError("PDF page size is too large.")
             if width_in * height_in > MAX_PAGE_AREA_SQIN:
                 raise WorkerError("PDF page size is too large.")
             geometry.append([width_in, height_in])
@@ -217,18 +293,21 @@ def op_pdf_text(data: bytes, args: dict) -> dict:
         _check_content_streams(reader, pages)
         chunks = []
         total = 0
+        truncated = False
         for page in pages:
             text = page.extract_text() or ""
             # A single page's expansion is contained by this process's
             # rlimits; check its size immediately and never accumulate
-            # past the cap.
-            if len(text) > max_chars:
-                text = text[:max_chars]
+            # past the cap. Truncation is reported, never silent.
+            if total + len(text) > max_chars:
+                truncated = True
+                text = text[:max(0, max_chars - total)]
             chunks.append(text)
             total += len(text)
-            if total >= max_chars:
+            if truncated:
                 break
-        return {"text": "\n".join(chunks)[:max_chars]}
+        return {"text": "\n".join(chunks)[:max_chars],
+                "truncated": truncated}
     except WorkerError:
         raise
     except Exception:

@@ -27,7 +27,8 @@ async def ocr_endpoint(file: UploadFile = File(...)):
     try:
         kind = await run_heavy_sync(validate_document, contents)
     except InvalidUpload as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(
+            status_code=getattr(exc, "status_code", 400), detail=str(exc))
     try:
         return await run_heavy_sync(
             extract_text_hybrid, contents, safe_filename(kind)
@@ -35,7 +36,8 @@ async def ocr_endpoint(file: UploadFile = File(...)):
     except ProviderUnavailable:
         raise HTTPException(status_code=503, detail="OCR provider unavailable")
     except InvalidUpload as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(
+            status_code=getattr(exc, "status_code", 400), detail=str(exc))
     except Exception as exc:
         logger.error("ocr_failed type=%s", type(exc).__name__)
         raise HTTPException(status_code=500, detail="OCR processing failed")

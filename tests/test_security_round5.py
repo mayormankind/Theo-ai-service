@@ -201,7 +201,7 @@ class OcrWarningPropagationTests(unittest.TestCase):
     def _mock_ocr_client(self, content, finish_reason="stop"):
         message = mock.Mock()
         message.content = content
-        choice = mock.Mock(message=message)
+        choice = mock.Mock(message=message, finish_reason="stop")
         choice.finish_reason = finish_reason
         client = mock.Mock()
         client.chat.completions.create.return_value = mock.Mock(
@@ -314,7 +314,7 @@ class EmbeddingTruncationTests(unittest.TestCase):
 
     def test_similarity_reports_truncated_inputs(self):
         with mock.patch.object(similarity_route, "get_embeddings",
-                               return_value=[VECTOR]):
+                               return_value=[VECTOR, VECTOR]):
             resp = self.client.post(
                 "/similarity",
                 json={"student_answer": "x" * 7000, "rubric": ["concept"]},

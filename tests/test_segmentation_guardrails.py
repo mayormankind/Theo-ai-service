@@ -227,7 +227,9 @@ class GuardrailWarningTests(unittest.TestCase):
         self.assertEqual(list(segments), ["1", "2", "3"])
         self.assertIn("Middle answer", segments["2"])
         self.assertNotIn("Middle answer", segments["1"])
-        self.assertEqual(warnings, [])
+        # Inferred label is a guess: flagged needs-review, not silent.
+        inferred = find(warnings, "unlabeled_heading_inferred", "2")
+        self.assertEqual(len(inferred), 1)
 
     def test_normal_choose_three_of_five_has_no_warnings(self):
         text = (
@@ -310,7 +312,7 @@ class UncategorizedWipeTests(unittest.TestCase):
         message = mock.Mock()
         message.content = payload
         client.chat.completions.create.return_value = mock.Mock(
-            choices=[mock.Mock(message=message)]
+            choices=[mock.Mock(message=message, finish_reason="stop")]
         )
         return client
 

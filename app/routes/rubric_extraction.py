@@ -23,6 +23,7 @@ from app.services.provider import (
     estimate_image_cost,
     estimate_text_cost,
     get_openai_client,
+    is_stop_finish_reason,
     log_provider_error,
 )
 from app.utils.concurrency import run_heavy_sync
@@ -192,6 +193,8 @@ def _compute_confidence(rubric: ExtractedRubric) -> float:
 def _validate_parts(rubric: ExtractedRubric) -> None:
     """Cross-field sanity the schema cannot express: labels filled in,
     question numbers unique, marks consistent with the stated total."""
+    if not rubric.questions:
+        raise ValueError("Invalid model response")
     seen = set()
     for question in rubric.questions:
         number = question.questionNumber.strip()
@@ -212,11 +215,14 @@ def _result_from_model_content(content: str) -> ExtractionResult:
 
 
 def _extract_from_text_sync(text: str) -> ExtractionResult:
+    if len(text) > MAX_RUBRIC_TEXT_CHARS:
+        # Never extract from a silently truncated marking scheme.
+        raise ValueError("Rubric text is too long")
     client = get_openai_client()
     prompt = (
         "Extract the complete rubric structure from the marking scheme "
         f"text and return structured JSON with this format:\n\n{_JSON_SHAPE}\n\n"
-        f"Text to analyze:\n{_delimit(text[:MAX_RUBRIC_TEXT_CHARS])}"
+        f"Text to analyze:\n{_delimit(text)}"
     )
     remaining = consume_provider_call(
         cost_units=estimate_text_cost(prompt, output_token_cap=4096))
@@ -239,6 +245,10 @@ def _extract_from_text_sync(text: str) -> ExtractionResult:
 def _strict_content(response) -> str:
     choices = getattr(response, "choices", None)
     if not isinstance(choices, list) or len(choices) != 1:
+        raise ValueError("Invalid model response")
+    if not is_stop_finish_reason(choices[0]):
+        # length/content_filter/tool_calls/missing/unknown: the JSON
+        # may parse yet be a partial rubric. Fail, never accept it.
         raise ValueError("Invalid model response")
     content = choices[0].message.content
     if not isinstance(content, str):

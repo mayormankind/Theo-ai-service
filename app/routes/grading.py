@@ -62,10 +62,13 @@ async def grade_endpoint(
     rubric_str: str = Form(...),
     file: Optional[UploadFile] = File(None),
     extracted_text: Optional[str] = Form(None),
+    ocr_warnings_str: Optional[str] = Form(None, alias="ocr_warnings"),
 ):
-    """
-    Single script grading pipeline.
-    """
+    # ``ocr_warnings`` (optional form field, JSON list as returned by
+    # /ocr) lets a caller that OCR'd earlier pass those warnings
+    # through instead of losing them between /ocr and /grade. It is
+    # sanitised and merged with any warnings detected here; malformed
+    # JSON is a 422, never silently dropped. Single-script pipeline.
     if len(rubric_str) > MAX_RUBRIC_JSON_CHARS:
         raise HTTPException(status_code=413, detail="Rubric is too large")
     if extracted_text is not None and len(extracted_text) > MAX_EXTRACTED_TEXT_CHARS:
@@ -154,6 +157,35 @@ async def grade_endpoint(
             )
 
     ocr_warnings = []
+    if ocr_warnings_str:
+        if len(ocr_warnings_str) > 50_000:
+            raise HTTPException(status_code=413,
+                                detail="OCR warnings are too large")
+        try:
+            supplied = json.loads(ocr_warnings_str)
+        except Exception:
+            raise HTTPException(status_code=422,
+                                detail="Invalid OCR warnings")
+        if not isinstance(supplied, list) or len(supplied) > 100:
+            raise HTTPException(status_code=422,
+                                detail="Invalid OCR warnings")
+        for warning in supplied:
+            if (not isinstance(warning, dict)
+                    or not isinstance(warning.get("code"), str)
+                    or not re.fullmatch(r"[a-z0-9_]{1,64}",
+                                        warning["code"])
+                    or not isinstance(warning.get("reason"), str)
+                    or not warning["reason"].strip()):
+                raise HTTPException(status_code=422,
+                                    detail="Invalid OCR warnings")
+            page = warning.get("page")
+            ocr_warnings.append({
+                "code": warning["code"],
+                "page": page if isinstance(page, int)
+                and not isinstance(page, bool) and 0 < page <= 1000
+                else None,
+                "reason": warning["reason"][:500],
+            })
     # Use pre-extracted text if provided,
     # otherwise run OCR on the file
     if extracted_text and extracted_text.strip():
@@ -182,7 +214,9 @@ async def grade_endpoint(
                 extract_text_hybrid, image_bytes, safe_filename(kind)
             )
         except InvalidUpload as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
+            raise HTTPException(
+                status_code=getattr(exc, "status_code", 400),
+                detail=str(exc))
         except ProviderUnavailable:
             raise HTTPException(status_code=503, detail="OCR provider unavailable")
         for warning in ocr_result.get("warnings") or []:
@@ -196,7 +230,8 @@ async def grade_endpoint(
                     and not isinstance(page, bool) else None,
                     "reason": warning["reason"][:500],
                 })
-        if ocr_result.get("needs_review") and not ocr_warnings:
+        if (ocr_result.get("needs_review") or ocr_result.get("truncated")
+                or ocr_result.get("warnings")) and not ocr_warnings:
             ocr_warnings.append({
                 "code": "ocr_low_quality", "page": None,
                 "reason": "OCR quality was flagged for lecturer review."})
@@ -238,6 +273,16 @@ async def grade_endpoint(
             status_code=503,
             detail="Segmentation unavailable — script not graded",
         )
+
+    # De-duplicate (supplied + detected may describe the same page).
+    _seen_warnings = set()
+    _deduped = []
+    for _w in ocr_warnings:
+        _key = (_w["code"], _w["page"], _w["reason"])
+        if _key not in _seen_warnings:
+            _seen_warnings.add(_key)
+            _deduped.append(_w)
+    ocr_warnings = _deduped[:100]
 
     # OCR truncation/failure/low-quality is whole-script: the page to
     # question mapping is unknown, so every question is needs_review
@@ -446,4 +491,7 @@ async def grade_endpoint(
             for warning in segmentation_warnings + embedding_warnings
         ],
         ocr_warnings=[OcrWarning(**warning) for warning in ocr_warnings],
+        needs_review=bool(
+            ocr_warnings or segmentation_warnings or embedding_warnings
+            or any(q.needs_review for q in results)),
     )

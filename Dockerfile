@@ -68,4 +68,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 # Deliberately NO --limit-max-requests: it would let an unauthenticated
 # flood force a worker restart and reset every in-process rate/provider
 # window (see app/security.py restart behaviour).
-CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1 --no-proxy-headers --no-server-header --limit-concurrency 16 --timeout-keep-alive 5 --timeout-graceful-shutdown 30 --h11-max-incomplete-event-size 32768 --no-access-log"]
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port \"${PORT:-8000}\" --workers 1 --no-proxy-headers --no-server-header --limit-concurrency 16 --timeout-keep-alive 5 --timeout-graceful-shutdown 30 --h11-max-incomplete-event-size 32768 --no-access-log"]

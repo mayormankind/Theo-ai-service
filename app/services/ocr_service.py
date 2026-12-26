@@ -21,7 +21,9 @@ from app.services.provider import (
     current_budget,
     ensure_budget,
     estimate_image_cost,
+    estimate_text_cost,
     get_openai_client,
+    is_stop_finish_reason,
     log_provider_error,
 )
 from app.utils.uploads import (
@@ -88,16 +90,20 @@ def extract_page_text_with_status(image_bytes: bytes,
 
     Status makes truncation/failure explicit instead of silent:
     ``failed`` (provider failure after bounded retries, text is ""),
-    ``truncated`` (provider stopped at the output-token cap, i.e.
-    finish_reason="length", or the page text hit the per-page char
-    cap), and ``illegible_count`` ([illegible] markers the model
+    ``truncated`` (any non-"stop" finish_reason -- "length",
+    "content_filter", "tool_calls", missing, or any future value --
+    or the page text hit the per-page char cap; partial output is
+    kept only as flagged needs-review text), ``finish_reason`` (the
+    provider value when it is a short string, else None), and
+    ``illegible_count`` ([illegible] markers the model
     emitted). Raises ProviderUnavailable only when the provider is not
     configured or the per-request budget/deadline is exhausted.
 
     Retry policy is explicit and small: at most 2 attempts per page,
     only on HTTP 429, each attempt consumes provider budget first, and
     no attempt or backoff sleep starts past the budget deadline."""
-    status = {"failed": False, "truncated": False, "illegible_count": 0}
+    status = {"failed": False, "truncated": False, "illegible_count": 0,
+              "finish_reason": None}
     kind = sniff_kind(image_bytes) or "jpeg"
     mime = _MIME_BY_KIND.get(kind, "image/jpeg")
     base64_image = base64.b64encode(image_bytes).decode("utf-8")
@@ -106,7 +112,8 @@ def extract_page_text_with_status(image_bytes: bytes,
 
     for attempt in range(attempts):
         remaining = consume_provider_call(
-            cost_units=estimate_image_cost(len(image_bytes)))
+            cost_units=estimate_image_cost(len(image_bytes))
+            + estimate_text_cost(TRANSCRIPTION_PROMPT))
         kwargs = {}
         if remaining is not None:
             kwargs["timeout"] = max(1.0, min(remaining, 120.0))
@@ -146,7 +153,12 @@ def extract_page_text_with_status(image_bytes: bytes,
                 status["failed"] = True
                 return "", status
             text = content.strip()
-            if getattr(choices[0], "finish_reason", None) == "length":
+            finish_reason = getattr(choices[0], "finish_reason", None)
+            if isinstance(finish_reason, str) and len(finish_reason) <= 64:
+                status["finish_reason"] = finish_reason
+            if not is_stop_finish_reason(choices[0]):
+                # length/content_filter/tool_calls/missing/unknown:
+                # partial or refused output, never a clean transcript.
                 status["truncated"] = True
             if len(text) > MAX_OCR_OUTPUT_CHARS_PER_PAGE:
                 status["truncated"] = True
@@ -182,7 +194,9 @@ def extract_page_text(image_bytes: bytes, max_retries: int = 2) -> str:
     """Text-only wrapper for single-page callers (identity extraction).
     Multi-page/grading callers must use the status form so truncation
     and failure propagate as needs-review, never a silent clean grade."""
-    text, _status = extract_page_text_with_status(image_bytes, max_retries)
+    text, status = extract_page_text_with_status(image_bytes, max_retries)
+    if status["failed"] or status["truncated"]:
+        return ""
     return text
 
 
@@ -358,10 +372,17 @@ def _extract_text_hybrid_inner(file_bytes: bytes, filename: str) -> dict:
                 raise ProviderUnavailable("AI provider call budget exceeded")
         page_text, page_status = extract_page_text_with_status(img_bytes)
         if page_status["truncated"]:
+            incomplete = page_status.get("finish_reason") not in (
+                None, "length", "stop")
             warnings.append(_ocr_warning(
-                "ocr_page_truncated", page_number,
-                f"OCR output for page {page_number} was truncated; "
-                "part of the page may be missing from the transcript."))
+                "ocr_page_incomplete" if incomplete
+                else "ocr_page_truncated", page_number,
+                f"OCR output for page {page_number} was "
+                + ("incomplete; the provider did not finish the page "
+                   "and part of it may be missing or refused."
+                   if incomplete else
+                   "truncated; part of the page may be missing from "
+                   "the transcript.")))
         if page_status["illegible_count"] >= 1:
             warnings.append(_ocr_warning(
                 "ocr_low_quality", page_number,
@@ -405,5 +426,6 @@ def _extract_text_hybrid_inner(file_bytes: bytes, filename: str) -> dict:
         "warnings": warnings,
         "needs_review": bool(warnings),
         "truncated": truncated or any(
-            w["code"] == "ocr_page_truncated" for w in warnings),
+            w["code"] in ("ocr_page_truncated", "ocr_page_incomplete")
+            for w in warnings),
     }

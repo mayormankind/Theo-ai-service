@@ -93,7 +93,7 @@ class LabelGrammarTests(Round2TestCase):
             captured.update(kwargs)
             message = mock.Mock()
             message.content = json.dumps({"1": LONG})
-            return mock.Mock(choices=[mock.Mock(message=message)])
+            return mock.Mock(choices=[mock.Mock(message=message, finish_reason="stop")])
 
         client.chat.completions.create.side_effect = create
         with mock.patch.object(seg, "get_openai_client", return_value=client):
@@ -319,7 +319,7 @@ class OcrBudgetTests(unittest.TestCase):
         def ok(**kwargs):
             message = mock.Mock()
             message.content = "text"
-            return mock.Mock(choices=[mock.Mock(message=message)])
+            return mock.Mock(choices=[mock.Mock(message=message, finish_reason="stop")])
 
         budget = ProviderBudget(max_calls=1, deadline_seconds=60)
         with provider.budget_scope(budget):

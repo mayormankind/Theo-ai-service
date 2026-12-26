@@ -14,6 +14,7 @@ from app.services.provider import (
     consume_provider_call,
     estimate_text_cost,
     get_openai_client,
+    is_stop_finish_reason,
     log_provider_error,
 )
 
@@ -139,8 +140,11 @@ _LEADING_MARKER = re.compile(
     r'|[\(]?[ \t]{0,8}(?P<rom>x|ix|iv|v?i{1,3}|v)[ \t]{0,8}[\).]'
     # bare QUESTION/Q followed by dots/dashes (no number — inferred later),
     # or QUESTION/Q alone on the line
-    r'|(?:questions?|q)[ \t]{0,8}[.:\-]{3,32}[ \t]{0,8}'
-    r'|(?:questions?|q)[ \t]{0,8}[.:\-]?[ \t]{0,8}(?=\r?\n|$)'
+    r'|(?:questions?|qtn|qn|q|answer)[ \t]{0,8}[.:\-]{3,32}[ \t]{0,8}'
+    r'|(?:questions?|qtn|qn|q|answer)[ \t]{0,8}[.:\-]?[ \t]{0,8}(?=\r?\n|$)'
+    # bare uppercase QUESTION:/Q: heading with the answer on the same
+    # line (lowercase prose "question: ..." inside an answer is not)
+    r'|(?-i:QUESTION|Q)[ \t]{0,8}[:.\-][ \t]{1,8}'
     r')',
     re.IGNORECASE,
 )
@@ -1106,6 +1110,10 @@ def segment_answers_with_warnings(
         accepted.append((line_start, answer_start, mapped))
 
     # Infer labels for unlabeled QUESTION blocks from document order.
+    # The inference is a guess, so each inferred label is flagged
+    # needs-review: segmentation/scores are unchanged, but a lecturer
+    # must confirm the answer really belongs to that question.
+    inferred_warnings: List[dict] = []
     if unlabeled and expected_index is not None:
         unmatched = [lbl for lbl in merged_labels if lbl not in used]
         for idx, (line_start, answer_start) in enumerate(unlabeled):
@@ -1116,6 +1124,16 @@ def segment_answers_with_warnings(
                 continue
             used.add(mapped)
             accepted.append((line_start, answer_start, mapped))
+            inferred_warnings.append(_warning(
+                "unlabeled_heading_inferred", mapped, None,
+                f"An unnumbered QUESTION heading was assigned to "
+                f"question {mapped} by document order; please check "
+                "it really is that question before finalising."))
+    elif unlabeled:
+        inferred_warnings.append(_warning(
+            "unlabeled_heading_inferred", None, None,
+            "An unnumbered QUESTION heading could not be matched to "
+            "a question; please check the script before finalising."))
 
     # Inferred headings were appended after the labelled ones; segment
     # boundaries only make sense in document order.
@@ -1127,6 +1145,7 @@ def segment_answers_with_warnings(
         extra_warnings: Optional[List[dict]] = None,
         heuristic_segments: Optional[dict] = None,
     ) -> Tuple[dict, List[dict]]:
+        extra_warnings = inferred_warnings + (extra_warnings or [])
         try:
             raw_segments = intelligent_segmentation_fallback(
                 raw_text, merged_labels if merged_labels else expected_labels
@@ -1231,7 +1250,8 @@ def segment_answers_with_warnings(
                         heuristic_segments=segments,
                     )
             warnings = (
-                _attempted_warnings(attempted, segments)
+                inferred_warnings
+                + _attempted_warnings(attempted, segments)
                 + _merged_answer_warnings(
                     raw_text, markers, accepted, segments, expected_index, attempted
                 )
@@ -1249,7 +1269,8 @@ def segment_answers_with_warnings(
     if expected_index is not None and len(expected_index) == 1:
         segments = {next(iter(expected_index)): stripped}
         return segments, _dedupe_warnings(
-            _attempted_warnings(attempted, segments) + warnings
+            inferred_warnings
+            + _attempted_warnings(attempted, segments) + warnings
         )
     if len(stripped) > 20:
         return llm_fallback()
@@ -1257,7 +1278,7 @@ def segment_answers_with_warnings(
     # segments rather than an "Uncategorized" blob. Grading then
     # reports answer_found=false honestly for a near-blank script.
     return {}, _dedupe_warnings(
-        _attempted_warnings(attempted, {}) + warnings
+        inferred_warnings + _attempted_warnings(attempted, {}) + warnings
     )
 
 
@@ -1329,7 +1350,9 @@ def intelligent_segmentation_fallback(
             )
         user_parts.append(f"{open_tag}\n{safe_text}\n{close_tag}")
         remaining = consume_provider_call(
-            cost_units=estimate_text_cost(safe_text, output_token_cap=8192))
+            cost_units=estimate_text_cost(
+                system, safe_text, json.dumps(clean_labels),
+                output_token_cap=8192))
         kwargs = {}
         if remaining is not None:
             kwargs["timeout"] = max(1.0, min(remaining, 120.0))
@@ -1347,6 +1370,10 @@ def intelligent_segmentation_fallback(
         )
         choices = getattr(response, "choices", None)
         if not isinstance(choices, list) or len(choices) != 1:
+            raise SegmentationError("Segmentation provider unavailable")
+        if not is_stop_finish_reason(choices[0]):
+            # length/content_filter/tool_calls/missing/unknown: partial
+            # JSON must never be graded as a complete split.
             raise SegmentationError("Segmentation provider unavailable")
         content = choices[0].message.content
         if not isinstance(content, str) or len(content) > 400_000:

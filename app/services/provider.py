@@ -111,6 +111,17 @@ def reset_provider_client_for_tests() -> None:
         _http_client = None
 
 
+def is_stop_finish_reason(choice) -> bool:
+    """True only for a clean provider completion.
+
+    Any other finish_reason (``length``, ``content_filter``,
+    ``tool_calls``, ``function_call``, a missing/None value, or a
+    future provider value) means the content may be partial, refused
+    or not the answer at all, so callers must treat it as
+    truncated/failed and never silently accept the partial output."""
+    return getattr(choice, "finish_reason", None) == "stop"
+
+
 def log_provider_error(event: str, exc: Exception) -> None:
     """Log only the event and exception class. Exception strings from the
     provider can contain student/rubric/model text and must not be logged."""
@@ -183,7 +194,10 @@ def estimate_text_cost(*texts: str, output_token_cap: int = 0) -> int:
         text = text or ""
         ascii_chars = len(text.encode("ascii", "ignore"))
         non_ascii_chars = len(text) - ascii_chars
-        units += ascii_chars // 4 + non_ascii_chars
+        # Ceil per text: floor division let a batch of many short
+        # inputs (100 embedding texts of 3 chars) reserve ~1 unit.
+        if text:
+            units += max(1, (ascii_chars + 3) // 4) + non_ascii_chars
     return max(1, units + max(0, int(output_token_cap)))
 
 

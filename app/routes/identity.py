@@ -10,7 +10,10 @@ import logging
 
 from fastapi import APIRouter, File, HTTPException, UploadFile
 
-from app.services.ocr_service import extract_page_text, process_file_to_images
+from app.services.ocr_service import (
+    extract_page_text_with_status,
+    process_file_to_images,
+)
 from app.utils.concurrency import run_heavy_sync
 from app.services.provider import ProviderUnavailable
 from app.utils.matric import (
@@ -45,11 +48,16 @@ def extract_matric(text: str) -> str | None:
 def _extract_identity_sync(file_bytes: bytes, filename: str) -> dict:
     pages = process_file_to_images(file_bytes, filename, max_pages=1)
     if not pages:
-        return {"matric": None, "confidence": 0}
-    page_text = extract_page_text(pages[0])
+        return {"matric": None, "confidence": 0, "needs_review": True}
+    page_text, status = extract_page_text_with_status(pages[0])
+    # A non-"stop" finish_reason (or any OCR failure/truncation) means
+    # the page text is partial: never trust a matric read from it.
+    if status["failed"] or status["truncated"]:
+        return {"matric": None, "confidence": 0, "needs_review": True}
     matric = extract_matric(page_text)
     confidence = 85 if is_valid_matric(matric) else 0
-    return {"matric": matric, "confidence": confidence}
+    return {"matric": matric, "confidence": confidence,
+            "needs_review": not is_valid_matric(matric)}
 
 
 @router.post("/extract-identity")
@@ -58,7 +66,8 @@ async def extract_identity(file: UploadFile = File(...)):
     try:
         kind = await run_heavy_sync(validate_document, contents)
     except InvalidUpload as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(
+            status_code=getattr(exc, "status_code", 400), detail=str(exc))
     try:
         return await run_heavy_sync(
             _extract_identity_sync, contents, safe_filename(kind)
@@ -66,7 +75,11 @@ async def extract_identity(file: UploadFile = File(...)):
     except ProviderUnavailable:
         raise HTTPException(status_code=503, detail="OCR provider unavailable")
     except InvalidUpload as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(
+            status_code=getattr(exc, "status_code", 400), detail=str(exc))
     except Exception as exc:
+        # Retryable server failure, not a 200 the caller could persist
+        # as "no matric on this script".
         logger.error("identity_extraction_failed type=%s", type(exc).__name__)
-        return {"matric": None, "confidence": 0}
+        raise HTTPException(
+            status_code=503, detail="Identity extraction unavailable")

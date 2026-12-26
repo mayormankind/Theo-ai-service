@@ -63,7 +63,43 @@ def ensure_parent_non_dumpable() -> bool:
 
 
 class ParserError(ValueError):
-    """Caller supplied a file we will not process. Message is safe."""
+    """Caller supplied a file we will not process. Message is safe.
+
+    ``retryable`` distinguishes a parser timeout/resource failure
+    (503: try again) from a genuinely unreadable upload (400)."""
+
+    def __init__(self, message: str, *, retryable: bool = False):
+        super().__init__(message)
+        self.retryable = retryable
+
+
+# Only these fixed worker messages may reach a caller. Anything else
+# from the worker (buggy/compromised parser echoing document text) is
+# replaced with the generic message.
+_SAFE_PARSER_MESSAGES = {
+    "Could not read the PDF file.",
+    "Could not read the image file.",
+    "Could not read the file.",
+    "Encrypted PDFs are not supported.",
+    "PDF page size is too large.",
+    "PDF page image is too large.",
+    "Image dimensions are too large.",
+    "Image has too many pixels.",
+    "Animated images are not supported.",
+    "invalid",
+}
+
+
+def _safe_parser_message(message) -> str:
+    if isinstance(message, str):
+        if message in _SAFE_PARSER_MESSAGES:
+            return message
+        import re
+
+        if re.fullmatch(r"PDF has too many pages \(maximum \d{1,3}\)\.",
+                        message):
+            return message
+    return "Could not read the file."
 
 
 def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
@@ -174,7 +210,8 @@ def run_capped(argv: list, payload: bytes, *, timeout: float,
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise ParserError("Could not read the file.")
+                raise ParserError("Could not read the file.",
+                                  retryable=True)
             ready, _, _ = select.select([fd], [], [], min(remaining, 1.0))
             if ready:
                 chunk = os.read(fd, 65536)
@@ -242,7 +279,7 @@ def run_parser(operation: str, data: bytes, args: dict | None = None,
         try:
             return parser_worker._OPS[operation](data, args or {})
         except parser_worker.WorkerError as exc:
-            raise ParserError(str(exc)) from None
+            raise ParserError(_safe_parser_message(str(exc))) from None
 
     header = json.dumps({"op": operation, "args": args or {}}).encode()
     env = _child_env({
@@ -264,11 +301,7 @@ def run_parser(operation: str, data: bytes, args: dict | None = None,
     except Exception:
         raise ParserError("Could not read the file.") from None
     if not reply.get("ok"):
-        message = reply.get("error") or "Could not read the file."
-        # Only our worker's fixed messages are relayed.
-        if not isinstance(message, str) or len(message) > 200:
-            message = "Could not read the file."
-        raise ParserError(message)
+        raise ParserError(_safe_parser_message(reply.get("error")))
     result = reply.get("result")
     if not isinstance(result, dict):
         raise ParserError("Could not read the file.")
