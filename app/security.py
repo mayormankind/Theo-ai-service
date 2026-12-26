@@ -62,7 +62,12 @@ DEFAULT_MAX_FILE_BYTES = 20 * 1024 * 1024
 DEFAULT_RATE_AUTHENTICATED_PER_IP = 120   # requests / minute / client IP
 DEFAULT_RATE_UNAUTHENTICATED_PER_IP = 60  # failed/absent-secret requests
 DEFAULT_RATE_GLOBAL = 600                 # authenticated requests / minute
-DEFAULT_MAX_CONCURRENT = 4                # heavy requests in flight
+DEFAULT_RATE_UNAUTHENTICATED_GLOBAL = 600  # failed/absent-secret / minute, all IPs
+# Joint memory budget (README "Instance sizing"): each heavy request
+# can hold a 21MiB body plus file/sanitised/base64 copies in the parent
+# and a parser/render child, so concurrency is the peak-memory
+# multiplier and is capped at 2 even via env.
+DEFAULT_MAX_CONCURRENT = 2                # heavy requests in flight
 DEFAULT_REQUEST_TIMEOUT = 180             # seconds, from request start
 DEFAULT_BODY_READ_TIMEOUT = 30            # seconds to receive the body
 DEFAULT_SLOT_WAIT_TIMEOUT = 2             # seconds waiting for a slot
@@ -83,7 +88,7 @@ def max_request_bytes() -> int:
     # Hard ceiling near the default: the body is buffered whole, per
     # concurrent request, so an env typo must not multiply peak memory.
     return _env_int("MAX_REQUEST_BYTES", DEFAULT_MAX_REQUEST_BYTES,
-                    1, 24 * 1024 * 1024)
+                    1, 22 * 1024 * 1024)
 
 
 def max_file_bytes() -> int:
@@ -132,12 +137,20 @@ _PLACEHOLDER_MARKERS = (
     "change-me", "changeme", "placeholder", "example-secret",
     "your-secret", "your_secret", "insert-secret", "replace-me",
     "replace_me", "default-secret", "secret-here",
+    # Common human-chosen fragments: a machine-generated secret
+    # containing one of these by chance is vanishingly unlikely, and
+    # failing closed only asks the operator to regenerate.
+    "password", "letmein", "iloveyou", "sunshine", "monkey",
+    "dragon", "football", "welcome", "admin123", "theograder",
 )
 
 # Keyboard walks and sequences are guessable even at length.
 _KEYBOARD_ROWS = (
     "qwertyuiop", "asdfghjkl", "zxcvbnm", "1234567890",
     "abcdefghijklmnopqrstuvwxyz",
+    # Column/diagonal walks ("1qaz2wsx...", "qazwsxedc...").
+    "1qaz2wsx3edc4rfv5tgb6yhn7ujm8ik9ol0p",
+    "qazwsxedcrfvtgbyhnujmikolp",
 )
 
 
@@ -151,35 +164,65 @@ def _has_keyboard_or_sequence_run(lowered: str, run: int = 6) -> bool:
 
 
 def secret_strength_ok(secret: str) -> bool:
-    """Length alone is not strength. Fail closed on placeholders, repeated
-    units, keyboard/sequence walks, and word phrases (four or more plain
-    alphabetic words joined by separators, with no digits/symbols mixing
-    them up): a shared secret must be machine-generated random, e.g.
-    ``openssl rand -hex 32``. The bar stays well below random hex/base64
-    entropy so a properly generated secret is never rejected at rollout."""
+    """Length alone is not strength. Fail closed on placeholders, common
+    fragments, repeated units, keyboard/sequence walks (including
+    separator-spaced and column walks), and word phrases (four or more
+    alphabetic words, camelCase included, with or without digits or
+    symbols mixed in): a shared secret must be machine-generated
+    random, e.g. ``openssl rand -hex 32``. The bar stays well below
+    random hex/base64 entropy so a properly generated secret is never
+    rejected at rollout."""
     if not (MIN_SECRET_LENGTH <= len(secret) <= MAX_SECRET_LENGTH):
+        return False
+    # A generated secret contains no whitespace or control characters;
+    # their presence means a human typed a phrase. (Outer whitespace
+    # from the env value is stripped before this check.)
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127
+           for ch in secret):
         return False
     lowered = secret.lower()
     if any(marker in lowered for marker in _PLACEHOLDER_MARKERS):
         return False
     if _has_keyboard_or_sequence_run(lowered):
         return False
-    tokens = [t for t in re.split(r"[^A-Za-z]+", secret) if t]
-    if (sum(1 for t in tokens if len(t) >= 3) >= 4
-            and not any(ch.isdigit() for ch in secret)
-            and sum(len(t) for t in tokens) >= 0.8 * len(secret)):
+    # Separator-spaced walks ("q w e r t y...", "a-b-c-d-e-f...") are
+    # the same walk with the separators removed.
+    compact = re.sub(r"[^a-z0-9]", "", lowered)
+    if _has_keyboard_or_sequence_run(compact):
+        return False
+    # Word phrases, including camelCase and digit/symbol decoration
+    # ("correct-horse-battery-staple-2026!", "TheQuickBrownFox...1!"):
+    # four or more word-like tokens covering most of the secret.
+    camel_split = re.sub(r"(?<=[a-z])(?=[A-Z])", "-", secret)
+    tokens = [t for t in re.split(r"[^A-Za-z]+", camel_split) if t]
+    word_tokens = [t for t in tokens if len(t) >= 3]
+    if (len(word_tokens) >= 4
+            and sum(len(t) for t in tokens) >= 0.6 * len(secret)
+            and len(set(t.lower() for t in word_tokens)) >= 3):
         return False  # a phrase, not a random secret
+    # A repeated token ("letmein-letmein-...", "sunshine-sunshine-...")
+    # is guessable however it is decorated.
+    lowered_tokens = [t.lower() for t in tokens if len(t) >= 4]
+    if lowered_tokens and max(
+            lowered_tokens.count(t) for t in set(lowered_tokens)) >= 3:
+        return False
     n = len(secret)
     counts: dict[str, int] = {}
     for ch in secret:
         counts[ch] = counts.get(ch, 0) + 1
     if len(counts) < 10:
         return False
-    # Reject short-period repetitions ("0123456789" x4, "abcd" x16):
-    # high per-character entropy on paper, trivially guessable in fact.
-    for period in range(1, 17):
-        unit = secret[:period]
-        if (unit * (n // period + 1))[:n] == secret:
+    # Reject repetitions of any period, exact or near-exact and
+    # case-insensitive ("0123456789" x4, a 27-char unit repeated with
+    # a truncated second copy): high per-character entropy on paper,
+    # trivially guessable in fact. At least 12 repeated positions are
+    # required, so a random secret matching its own period at >=90%
+    # of them is negligible-probability. n <= 512, so this is cheap.
+    for period in range(1, n - 11):
+        matches = sum(
+            1 for i in range(period, n)
+            if lowered[i] == lowered[i - period])
+        if matches >= 0.9 * (n - period):
             return False
     entropy = -sum((c / n) * math.log2(c / n) for c in counts.values())
     return entropy >= 3.0
@@ -257,8 +300,17 @@ class _RateLimiter:
     Dockerfile), so in-process state is authoritative for this instance;
     a multi-instance deployment needs a shared limiter at the edge.
 
+    Restart behaviour: windows are in-process and reset on restart.
+    That is bounded, not silent: uvicorn is run without
+    --limit-max-requests (an unauthenticated flood must not be able to
+    force a worker restart and reset every window), the service is a
+    single worker, and the provider-side spend cap in the rollout
+    checklist is the restart-proof backstop. A platform restart/deploy
+    resets at most one minute of rate windows and one hour of the
+    in-process provider cap.
+
     Memory is hard-bounded: per-IP buckets live in LRU maps capped at
-    RATE_LIMIT_MAX_BUCKETS (default 10000) each, expired buckets are
+    RATE_LIMIT_MAX_BUCKETS (default 2000) each, expired buckets are
     pruned periodically and the least-recently-seen bucket is evicted
     when a cap is hit, so rotating source IPs cannot grow memory
     without bound."""
@@ -279,13 +331,14 @@ class _RateLimiter:
         self._auth: "OrderedDict[str, deque]" = OrderedDict()
         self._health: "OrderedDict[str, deque]" = OrderedDict()
         self._global: deque = deque()
+        self._global_unauthenticated: deque = deque()
         self._global_health: deque = deque()
         self._lock = asyncio.Lock()
         self._checks_since_prune = 0
 
     @staticmethod
     def _max_buckets() -> int:
-        return _env_int("RATE_LIMIT_MAX_BUCKETS", 10000, 100, 50000)
+        return _env_int("RATE_LIMIT_MAX_BUCKETS", 2000, 100, 5000)
 
     def _prune(self, buckets: "OrderedDict[str, deque]", now: float) -> None:
         cutoff = now - self.WINDOW
@@ -329,23 +382,34 @@ class _RateLimiter:
                     self._prune(getattr(self, attr), now)
             if stage in self._STAGES:
                 attr, env_name, default, legacy = self._STAGES[stage]
-                limit = _env_int(env_name, default, 1, 100000)
+                limit = _env_int(env_name, default, 1, 10000)
                 if legacy and not os.getenv(env_name) and os.getenv(legacy):
-                    limit = _env_int(legacy, default, 1, 100000)
+                    limit = _env_int(legacy, default, 1, 10000)
                 bucket = self._bucket_for(getattr(self, attr), client_ip, now)
                 if not self._window_allows(bucket, now, limit):
                     return False
+                if stage == "unauthenticated":
+                    # Global cap: a distributed failed-secret flood that
+                    # stays under every per-IP limit is still bounded.
+                    # It is a separate bucket from the authenticated
+                    # global cap, so exhausting it cannot lock out the
+                    # legitimate secret-holding frontend.
+                    global_limit = _env_int(
+                        "RATE_LIMIT_UNAUTHENTICATED_GLOBAL_PER_MINUTE",
+                        DEFAULT_RATE_UNAUTHENTICATED_GLOBAL, 10, 10000)
+                    return self._window_allows(
+                        self._global_unauthenticated, now, global_limit)
                 if stage == "health":
                     # Global health cap bounds a distributed flood that
                     # stays under every per-IP limit.
                     global_limit = _env_int(
-                        "RATE_LIMIT_HEALTH_GLOBAL_PER_MINUTE", 3000, 10, 1000000)
+                        "RATE_LIMIT_HEALTH_GLOBAL_PER_MINUTE", 3000, 10, 10000)
                     return self._window_allows(
                         self._global_health, now, global_limit)
                 return True
             if stage == "global":
                 global_limit = _env_int("RATE_LIMIT_GLOBAL_PER_MINUTE",
-                                        DEFAULT_RATE_GLOBAL, 1, 100000)
+                                        DEFAULT_RATE_GLOBAL, 1, 10000)
                 return self._window_allows(self._global, now, global_limit)
             return True
 
@@ -354,6 +418,7 @@ class _RateLimiter:
         self._auth.clear()
         self._health.clear()
         self._global.clear()
+        self._global_unauthenticated.clear()
         self._global_health.clear()
         self._checks_since_prune = 0
 
@@ -393,7 +458,7 @@ _background_tasks: set = set()
 
 def _get_semaphore() -> asyncio.Semaphore:
     global _semaphore, _semaphore_limit
-    limit = _env_int("MAX_CONCURRENT_REQUESTS", DEFAULT_MAX_CONCURRENT, 1, 8)
+    limit = _env_int("MAX_CONCURRENT_REQUESTS", DEFAULT_MAX_CONCURRENT, 1, 2)
     if _semaphore is None or _semaphore_limit != limit:
         _semaphore = asyncio.Semaphore(limit)
         _semaphore_limit = limit

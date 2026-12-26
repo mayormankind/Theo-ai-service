@@ -37,8 +37,12 @@ from app.utils.uploads import (
 # time, so peak memory is one raster, not thirty. Per-page and total pixel
 # budgets stop a small PDF with huge page boxes (or 30 dense pages) from
 # exhausting a small instance.
-MAX_PAGE_PIXELS = 20_000_000
-MAX_TOTAL_PIXELS = 150_000_000
+# 8MP/page: A4 at 200dpi is 3.74MP, A3 7.48MP; larger pages are
+# rendered at reduced dpi to fit, never rasterised bigger. Total is a
+# work bound (30 A4 pages = 112MP), not peak memory: one page at a
+# time. See README "Instance sizing" for the joint arithmetic.
+MAX_PAGE_PIXELS = 8_000_000
+MAX_TOTAL_PIXELS = 120_000_000
 MAX_PAGE_DIMENSION_PX = 10000
 RENDER_DPI = 200
 # Explicit provider-call ceiling for one OCR pipeline: at most two
@@ -74,15 +78,26 @@ def extract_student_id(text: str) -> str:
     return extract_matric(text) or "UNKNOWN"
 
 
-def extract_page_text(image_bytes: bytes, max_retries: int = 2) -> str:
-    """Transcribe one page image. Returns "" on provider failure after
-    bounded retries so the caller can mark the page for review; raises
-    ProviderUnavailable only when the provider is not configured or the
-    per-request provider budget/deadline is exhausted.
+def _ocr_warning(code: str, page, reason: str) -> dict:
+    return {"code": code, "page": page, "reason": reason}
 
-    Retry policy is explicit and small: at most 2 attempts per page, only
-    on HTTP 429, each attempt consumes provider budget first, and no
-    attempt or backoff sleep starts past the budget deadline."""
+
+def extract_page_text_with_status(image_bytes: bytes,
+                                  max_retries: int = 2):
+    """Transcribe one page image, returning (text, status).
+
+    Status makes truncation/failure explicit instead of silent:
+    ``failed`` (provider failure after bounded retries, text is ""),
+    ``truncated`` (provider stopped at the output-token cap, i.e.
+    finish_reason="length", or the page text hit the per-page char
+    cap), and ``illegible_count`` ([illegible] markers the model
+    emitted). Raises ProviderUnavailable only when the provider is not
+    configured or the per-request budget/deadline is exhausted.
+
+    Retry policy is explicit and small: at most 2 attempts per page,
+    only on HTTP 429, each attempt consumes provider budget first, and
+    no attempt or backoff sleep starts past the budget deadline."""
+    status = {"failed": False, "truncated": False, "illegible_count": 0}
     kind = sniff_kind(image_bytes) or "jpeg"
     mime = _MIME_BY_KIND.get(kind, "image/jpeg")
     base64_image = base64.b64encode(image_bytes).decode("utf-8")
@@ -122,32 +137,53 @@ def extract_page_text(image_bytes: bytes, max_retries: int = 2) -> str:
             if not isinstance(choices, list) or len(choices) != 1:
                 log_provider_error("ocr_provider_error",
                                    RuntimeError("malformed response"))
-                return ""
+                status["failed"] = True
+                return "", status
             content = choices[0].message.content
             if not isinstance(content, str):
                 log_provider_error("ocr_provider_error",
                                    RuntimeError("malformed response"))
-                return ""
-            return content.strip()[:MAX_OCR_OUTPUT_CHARS_PER_PAGE]
+                status["failed"] = True
+                return "", status
+            text = content.strip()
+            if getattr(choices[0], "finish_reason", None) == "length":
+                status["truncated"] = True
+            if len(text) > MAX_OCR_OUTPUT_CHARS_PER_PAGE:
+                status["truncated"] = True
+                text = text[:MAX_OCR_OUTPUT_CHARS_PER_PAGE]
+            status["illegible_count"] = text.lower().count("[illegible]")
+            return text, status
         except ProviderUnavailable:
             raise
         except Exception as exc:
-            status = getattr(exc, "status_code", None)
-            if status == 429 and attempt + 1 < attempts:
+            status_code = getattr(exc, "status_code", None)
+            if status_code == 429 and attempt + 1 < attempts:
                 budget = current_budget()
                 wait_time = min(2 ** attempt, 4)
                 if budget is not None:
                     if budget.remaining_seconds() <= wait_time:
                         log_provider_error("ocr_provider_error", exc)
-                        return ""
+                        status["failed"] = True
+                        return "", status
                 logger.warning("ocr_rate_limited attempt=%s", attempt + 1)
                 if budget is not None and budget.cancelled:
-                    return ""
+                    status["failed"] = True
+                    return "", status
                 time.sleep(wait_time)
                 continue
             log_provider_error("ocr_provider_error", exc)
-            return ""
-    return ""
+            status["failed"] = True
+            return "", status
+    status["failed"] = True
+    return "", status
+
+
+def extract_page_text(image_bytes: bytes, max_retries: int = 2) -> str:
+    """Text-only wrapper for single-page callers (identity extraction).
+    Multi-page/grading callers must use the status form so truncation
+    and failure propagate as needs-review, never a silent clean grade."""
+    text, _status = extract_page_text_with_status(image_bytes, max_retries)
+    return text
 
 
 def _pdf_page_geometry(file_bytes: bytes, last_page: int):
@@ -159,7 +195,7 @@ def _pdf_page_geometry(file_bytes: bytes, last_page: int):
             raise InvalidUpload("Could not read the PDF file.")
         if (width_in * RENDER_DPI > MAX_PAGE_DIMENSION_PX
                 or height_in * RENDER_DPI > MAX_PAGE_DIMENSION_PX
-                or width_in * height_in * 72 * 72 > MAX_PAGE_PIXELS):
+                or width_in * height_in > 2500):
             raise InvalidUpload("PDF page size is too large.")
     return geometry
 
@@ -182,9 +218,9 @@ def _render_total_budget_seconds() -> float:
         return 120.0
 
 
-# PNG of a 20M-pixel page is bounded well under this; anything larger is
+# PNG of an 8M-pixel page is bounded well under this; anything larger is
 # a renderer gone wrong and is killed by the capped reader.
-_MAX_RENDER_OUTPUT_BYTES = 80 * 1024 * 1024
+_MAX_RENDER_OUTPUT_BYTES = 32 * 1024 * 1024
 
 
 def _render_pdf_page(file_bytes: bytes, page: int, dpi: int,
@@ -197,7 +233,7 @@ def _render_pdf_page(file_bytes: bytes, page: int, dpi: int,
 
     env = _child_env({
         "RENDER_CPU_SECONDS": str(int(timeout) + 5),
-        "RENDER_MEMORY_MB": "1024",
+        "RENDER_MEMORY_MB": "512",
     })
     try:
         png_bytes = run_capped(
@@ -263,8 +299,10 @@ def iter_file_page_images(file_bytes: bytes, filename: str = "upload.pdf",
             dpi = RENDER_DPI
             pixels_at_dpi = width_in * height_in * dpi * dpi
             if pixels_at_dpi > MAX_PAGE_PIXELS:
-                dpi = max(72, int(dpi * (MAX_PAGE_PIXELS / pixels_at_dpi) ** 0.5))
+                dpi = max(36, int(dpi * (MAX_PAGE_PIXELS / pixels_at_dpi) ** 0.5))
             page_pixels = int(width_in * dpi) * int(height_in * dpi)
+            if page_pixels > MAX_PAGE_PIXELS:
+                raise InvalidUpload("PDF page size is too large.")
             total_pixels += page_pixels
             if total_pixels > MAX_TOTAL_PIXELS:
                 raise InvalidUpload("PDF has too many pixels to process.")
@@ -308,6 +346,7 @@ def extract_text_hybrid(file_bytes: bytes, filename: str = "image.jpg") -> dict:
 
 def _extract_text_hybrid_inner(file_bytes: bytes, filename: str) -> dict:
     extracted_pages = []
+    warnings = []
     page_number = 0
     budget = current_budget()
     calls_at_start = budget.used if budget is not None else 0
@@ -317,25 +356,54 @@ def _extract_text_hybrid_inner(file_bytes: bytes, filename: str) -> dict:
             budget.check_deadline()
             if budget.used - calls_at_start >= MAX_OCR_PROVIDER_CALLS:
                 raise ProviderUnavailable("AI provider call budget exceeded")
-        page_text = extract_page_text(img_bytes)
+        page_text, page_status = extract_page_text_with_status(img_bytes)
+        if page_status["truncated"]:
+            warnings.append(_ocr_warning(
+                "ocr_page_truncated", page_number,
+                f"OCR output for page {page_number} was truncated; "
+                "part of the page may be missing from the transcript."))
+        if page_status["illegible_count"] >= 1:
+            warnings.append(_ocr_warning(
+                "ocr_low_quality", page_number,
+                f"OCR marked {page_status['illegible_count']} passages "
+                f"illegible on page {page_number}; the transcript may "
+                "not faithfully represent the script."))
         if page_text:
             extracted_pages.append(page_text)
         else:
             logger.warning("ocr_page_failed page=%s", page_number)
+            warnings.append(_ocr_warning(
+                "ocr_page_failed", page_number,
+                f"OCR failed for page {page_number}; that page was not "
+                "transcribed and any answer on it is ungraded."))
             extracted_pages.append(
                 f"[PAGE {page_number} EXTRACTION FAILED - please review original script]"
             )
     if not extracted_pages:
         raise InvalidUpload("Could not read the uploaded file.")
 
-    full_text = "\n\n".join(extracted_pages)[:200_000]
-    any_page_failed = any("EXTRACTION FAILED" in p for p in extracted_pages)
+    joined = "\n\n".join(extracted_pages)
+    truncated = len(joined) > 200_000
+    if truncated:
+        warnings.append(_ocr_warning(
+            "ocr_text_truncated", None,
+            "The OCR transcript exceeded the processing limit and was "
+            "truncated; later answers may be missing."))
+    full_text = joined[:200_000]
+    if not full_text.strip():
+        warnings.append(_ocr_warning(
+            "ocr_low_quality", None,
+            "OCR produced no usable text from the script."))
     return {
         "extracted_text": full_text,
         "extraction_method": "gpt4-mini",
         "confidence_flag": (
-            "low_quality_fallback_used"
-            if any_page_failed or not full_text.strip()
-            else "acceptable"
+            "low_quality_fallback_used" if warnings else "acceptable"
         ),
+        # Explicit propagation: grading turns every warning here into
+        # needs_review on the response, never a silent clean grade.
+        "warnings": warnings,
+        "needs_review": bool(warnings),
+        "truncated": truncated or any(
+            w["code"] == "ocr_page_truncated" for w in warnings),
     }

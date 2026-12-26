@@ -19,7 +19,7 @@ _PREAMBLE_MAX_LINES = 5
 _PREAMBLE_MAX_LINE_CHARS = 300
 _PREAMBLE_MAX_HEAD_CHARS = 2_000
 _PREAMBLE_KEYWORDS = ("structure", "follows", "text")
-_FENCE_RE = re.compile(r"(?m)^```[A-Za-z0-9_-]*[ \t]*\n?")
+_FENCE_RE = re.compile(r"(?m)^```[A-Za-z0-9_-]{0,32}[ \t]{0,32}\n?")
 
 
 def _strip_preamble(raw: str) -> str:

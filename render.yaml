@@ -34,3 +34,8 @@ services:
     # - Set a provider-side spend limit on the OpenAI account; the
     #   in-process global cap is per-instance only.
     # - Read-only root filesystem / resource limits if the plan allows.
+    # - Instance sizing: the joint memory budget (README "Instance
+    #   sizing") needs a >=1GiB instance at the concurrency cap of 2.
+    #   The free plan above is unchanged here because plan/host is a
+    #   separate platform decision; do not merge/deploy expecting the
+    #   worst case to fit a 512MiB instance.

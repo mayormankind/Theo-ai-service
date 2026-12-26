@@ -19,6 +19,10 @@ def _clamped_env_int(name: str, default: int, minimum: int, maximum: int) -> int
 
 
 def _apply_rlimits() -> None:
+    try:
+        os.umask(0o077)
+    except Exception:
+        pass
     # Same residual mitigations as the parser worker: non-dumpable,
     # no-new-privs, no core dumps, and RLIMIT_NPROC so a compromised
     # renderer cannot fork-bomb (pdftoppm itself needs no children).
@@ -35,7 +39,7 @@ def _apply_rlimits() -> None:
     except ImportError:
         return
     cpu = _clamped_env_int("RENDER_CPU_SECONDS", 65, 1, 300)
-    mem_mb = _clamped_env_int("RENDER_MEMORY_MB", 1024, 128, 1024)
+    mem_mb = _clamped_env_int("RENDER_MEMORY_MB", 512, 128, 512)
     limits = [
         (resource.RLIMIT_CPU, (cpu, cpu + 5)),
         (resource.RLIMIT_AS, (mem_mb * 1024 * 1024,) * 2),
@@ -56,6 +60,16 @@ def main() -> int:
     dpi = max(36, min(int(sys.argv[1]), 600))
     page = max(1, min(int(sys.argv[2]), 1000))
     _apply_rlimits()
+    # Fixed PATH and an absolute binary path: never resolve pdftoppm
+    # through an inherited PATH a writable directory could shadow.
+    os.environ["PATH"] = "/usr/local/bin:/usr/bin:/bin"
+    for directory in ("/usr/bin", "/usr/local/bin", "/bin"):
+        candidate = os.path.join(directory, "pdftoppm")
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            os.execv(candidate, [
+                candidate, "-png", "-r", str(dpi),
+                "-f", str(page), "-l", str(page), "-singlefile", "-",
+            ])
     os.execvp("pdftoppm", [
         "pdftoppm", "-png", "-r", str(dpi),
         "-f", str(page), "-l", str(page), "-singlefile", "-",

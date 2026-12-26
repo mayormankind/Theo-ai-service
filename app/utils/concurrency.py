@@ -39,10 +39,12 @@ def _max_workers() -> int:
     # only needs enough threads for slot holders plus timed-out work
     # still finishing under a held slot. Bounded regardless of env.
     try:
-        value = int(os.getenv("MAX_CONCURRENT_REQUESTS", "4"))
+        value = int(os.getenv("MAX_CONCURRENT_REQUESTS", "2"))
     except ValueError:
-        value = 4
-    return max(2, min(value, 8)) + 4
+        value = 2
+    # Slot holders (capped at 2, joint memory budget) plus timed-out
+    # work still finishing under a held slot.
+    return max(1, min(value, 2)) + 2
 
 
 def _get_executor() -> concurrent.futures.ThreadPoolExecutor:

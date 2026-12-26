@@ -33,8 +33,8 @@ _OP_OUTPUT_CAPS = {
     "pdf_geometry": 64 * 1024,
     "pdf_text": 4 * 1024 * 1024,
     "validate_image": 64 * 1024,
-    "sanitize_image": _MAX_PARSER_OUTPUT,
-    "png_to_jpeg": 36 * 1024 * 1024,
+    "sanitize_image": 24 * 1024 * 1024,
+    "png_to_jpeg": 18 * 1024 * 1024,
 }
 
 
@@ -73,17 +73,34 @@ def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
         return default
 
 
+# Fixed PATH, never inherited: the render worker execs pdftoppm by
+# name, so an inherited PATH with a writable directory first would let
+# a planted binary run as the renderer. Only the extra keys below may
+# be added by callers; nothing can override PATH/PYTHONPATH or smuggle
+# loader/proxy/CA variables (LD_PRELOAD, HTTP_PROXY, SSL_CERT_FILE...)
+# into a child that parses untrusted documents.
+_CHILD_PATH = "/usr/local/bin:/usr/bin:/bin"
+_CHILD_EXTRA_KEYS = {
+    "PARSER_CPU_SECONDS", "PARSER_MEMORY_MB",
+    "RENDER_CPU_SECONDS", "RENDER_MEMORY_MB",
+}
+
+
 def _child_env(extra: dict | None = None) -> dict:
     env = {
-        "PATH": os.getenv("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "PATH": _CHILD_PATH,
         "PYTHONPATH": str(_REPO_ROOT),
         "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONNOUSERSITE": "1",
+        "PYTHONSAFEPATH": "1",
         "LANG": "C.UTF-8",
         "HOME": "/tmp",
         "TMPDIR": "/tmp",
     }
     if extra:
-        env.update(extra)
+        for key, value in extra.items():
+            if key in _CHILD_EXTRA_KEYS:
+                env[key] = value
     return env
 
 
@@ -134,7 +151,7 @@ def run_capped(argv: list, payload: bytes, *, timeout: float,
     proc = subprocess.Popen(
         argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL, env=env, cwd=str(_REPO_ROOT),
-        start_new_session=True,
+        start_new_session=True, close_fds=True, umask=0o077,
     )
     deadline = time.monotonic() + max(0.1, timeout)
     out = bytearray()
@@ -230,9 +247,10 @@ def run_parser(operation: str, data: bytes, args: dict | None = None,
     header = json.dumps({"op": operation, "args": args or {}}).encode()
     env = _child_env({
         "PARSER_CPU_SECONDS": str(int(timeout) + 5),
-        # Hard ceiling 1024MB regardless of env: four concurrent parsers
-        # at a larger cap would exceed a small instance's memory.
-        "PARSER_MEMORY_MB": str(_env_int("PARSER_MEMORY_MB", 1024, 256, 1024)),
+        # Hard ceiling 512MiB regardless of env: two concurrent parsers
+        # (the concurrency cap) at a larger cap would break the joint
+        # memory budget for a 1GiB instance (README "Instance sizing").
+        "PARSER_MEMORY_MB": str(_env_int("PARSER_MEMORY_MB", 512, 256, 512)),
     })
     raw = run_capped(
         [sys.executable, "-m", "app.utils.parser_worker"],

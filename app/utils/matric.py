@@ -36,10 +36,13 @@ import re
 # OCR digit confusions, applied to the department (letter) part only.
 _LETTER_FIXES = str.maketrans({"1": "I", "5": "S", "0": "O"})
 
+# Bounded horizontal whitespace and a bounded capture: this regex is
+# searched over up to 200k chars of OCR text, and an unbounded \s run
+# or rest-of-line capture is adversarial backtracking/copying surface.
 _LABEL_RE = re.compile(
-    r"(?:candidate'?s?\s+number"
-    r"|matric(?:ulation)?(?:\s+(?:no\.?|number))?"
-    r"|id|no\.?)\s*[:\-]?\s*([^\n]+)",
+    r"(?:candidate'?s?[ \t]{1,8}number"
+    r"|matric(?:ulation)?(?:[ \t]{1,8}(?:no\.?|number))?"
+    r"|id|no\.?)[ \t]{0,8}[:\-]?[ \t]{0,8}([^\n]{1,256})",
     re.IGNORECASE,
 )
 
@@ -86,7 +89,7 @@ def normalize_matric(raw: str) -> str | None:
     candidate = m.group(1).strip() if m else raw.strip()
 
     # 2. Collapse spaces around slashes; drop remaining spaces and dashes.
-    cleaned = re.sub(r"\s*/\s*", "/", candidate)
+    cleaned = re.sub(r"[ \t]{0,8}/[ \t]{0,8}", "/", candidate)
     cleaned = re.sub(r"[\s\-]+", "", cleaned).upper()
 
     # 3. Slash-separated form.

@@ -91,7 +91,7 @@ def _delimit(text: str) -> str:
     import secrets as _secrets
 
     nonce = _secrets.token_hex(8)
-    safe = re.sub(r"</?untrusted_document[^>]*>", "[tag removed]", text,
+    safe = re.sub(r"</?untrusted_document[^>\n]{0,64}>", "[tag removed]", text,
                   flags=re.IGNORECASE)
     return (f"<untrusted_document_{nonce}>\n{safe}\n"
             f"</untrusted_document_{nonce}>")

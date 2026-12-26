@@ -23,7 +23,9 @@ logger = logging.getLogger("theograder.ai_service")
 
 MAX_PDF_PAGES = 30
 MAX_IMAGE_DIMENSION = 10000
-MAX_IMAGE_PIXELS = 40_000_000
+# Joint memory budget: see README "Instance sizing" and
+# app/utils/parser_worker.py (same cap enforced in the sandbox).
+MAX_IMAGE_PIXELS = 12_000_000
 
 _KIND_BY_MAGIC = (
     (b"%PDF-", "pdf"),

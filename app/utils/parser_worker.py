@@ -17,12 +17,15 @@ import sys
 
 MAX_PDF_PAGES = 30
 MAX_IMAGE_DIMENSION = 10000
-MAX_IMAGE_PIXELS = 40_000_000
+# Joint memory budget (README "Instance sizing"): 12MP covers a
+# 4000x3000 phone photo; decoded RGBA is 48MiB and the pixel rebuild
+# below transiently holds ~3 copies, inside the 512MiB child cap.
+MAX_IMAGE_PIXELS = 12_000_000
 MAX_PDF_OBJECTS = 20_000
 # Compressed content-stream budget: checked from stream dictionaries
 # before any text extraction expands them.
 MAX_PDF_CONTENT_STREAM_BYTES = 10 * 1024 * 1024
-MAX_SANITIZED_IMAGE_BYTES = 25 * 1024 * 1024
+MAX_SANITIZED_IMAGE_BYTES = 16 * 1024 * 1024
 # PDF page geometry budget. pdftoppm renders the CropBox (falling back
 # to MediaBox), so both boxes must be budgeted: a small MediaBox with a
 # huge CropBox must not bypass the pixel cap. 50in/side matches the
@@ -30,7 +33,7 @@ MAX_SANITIZED_IMAGE_BYTES = 25 * 1024 * 1024
 # the minimum render dpi the raster stays within the page pixel budget.
 MAX_PAGE_DIMENSION_IN = 50.0
 MAX_PAGE_AREA_SQIN = 2500.0
-MAX_RENDER_PIXELS = 21_000_000
+MAX_RENDER_PIXELS = 9_000_000
 # A parser needs no children at all. RLIMIT_NPROC is per real UID, so
 # this also fails fork() when the UID already runs many tasks; the
 # parser itself never forks, so a low value is safe for it and stops a
@@ -46,6 +49,10 @@ def _clamped_env_int(name: str, default: int, minimum: int, maximum: int) -> int
 
 
 def _apply_rlimits() -> None:
+    try:
+        os.umask(0o077)  # nothing this child creates is world-readable
+    except Exception:
+        pass
     # Non-dumpable + no-new-privs first: same-UID children must not be
     # able to ptrace each other/the parent or gain privileges via exec.
     try:
@@ -61,7 +68,7 @@ def _apply_rlimits() -> None:
     except ImportError:
         return
     cpu = _clamped_env_int("PARSER_CPU_SECONDS", 25, 1, 180)
-    mem_mb = _clamped_env_int("PARSER_MEMORY_MB", 1024, 128, 1024)
+    mem_mb = _clamped_env_int("PARSER_MEMORY_MB", 512, 128, 512)
     limits = [
         (resource.RLIMIT_CPU, (cpu, cpu + 5)),
         (resource.RLIMIT_AS, (mem_mb * 1024 * 1024, mem_mb * 1024 * 1024)),
@@ -263,10 +270,28 @@ def op_validate_image(data: bytes, args: dict) -> dict:
         img.close()
 
 
+def _rebuild_from_pixels(img):
+    """A brand-new image holding only decoded pixels.
+
+    Saving the decoded image object directly is NOT metadata stripping:
+    Pillow carries ``img.info`` into the encoder, so a JPEG comment and
+    a PNG ICC profile survived re-encode (round-5 probe). ``frombytes``
+    on the raw pixel buffer gives an image with empty info: no EXIF,
+    GPS, ICC, comment, text chunks, XMP or appended payload can ride
+    along, for any format. Callers convert to the target mode first
+    and close the source promptly to bound the transient copies."""
+    from PIL import Image
+
+    rebuilt = Image.frombytes(img.mode, img.size, img.tobytes())
+    rebuilt.info.clear()
+    return rebuilt
+
+
 def op_sanitize_image(data: bytes, args: dict) -> dict:
-    """Re-encode an image from decoded pixels only: EXIF (including GPS),
-    ICC profiles, text chunks and any appended/polyglot payload do not
-    survive. Orientation is applied to the pixels before stripping."""
+    """Re-encode an image rebuilt from decoded pixels only: EXIF
+    (including GPS), ICC profiles, JPEG comments, PNG text chunks, XMP
+    and any appended/polyglot payload do not survive. Orientation is
+    applied to the pixels before the rebuild."""
     from PIL import Image, ImageOps
 
     img = _open_image(data)
@@ -297,7 +322,18 @@ def op_sanitize_image(data: bytes, args: dict) -> dict:
                 img = img.convert("RGBA")
             save_kwargs = {"quality": 90}
             out_format = "WEBP"
+        rebuilt = _rebuild_from_pixels(img)
+        img.close()
+        img = rebuilt
         buf = io.BytesIO()
+        # Explicit empty metadata as defence in depth on top of the
+        # pixel rebuild (encoder defaults must never resurrect info).
+        if out_format == "JPEG":
+            save_kwargs.update(exif=b"", icc_profile=None, comment=b"")
+        elif out_format == "PNG":
+            save_kwargs.update(icc_profile=None)
+        else:
+            save_kwargs.update(exif=b"", icc_profile=None, xmp=b"")
         img.save(buf, format=out_format, **save_kwargs)
         encoded = buf.getvalue()
         if len(encoded) > MAX_SANITIZED_IMAGE_BYTES:
@@ -335,8 +371,13 @@ def op_png_to_jpeg(data: bytes, args: dict) -> dict:
             if getattr(img, "n_frames", 1) > 1:
                 raise WorkerError("Could not read the PDF file.")
             img.load()
+            rgb = img.convert("RGB")
+            rebuilt = _rebuild_from_pixels(rgb)
+            rgb.close()
             buf = io.BytesIO()
-            img.convert("RGB").save(buf, format="JPEG", quality=88)
+            rebuilt.save(buf, format="JPEG", quality=88,
+                         exif=b"", icc_profile=None, comment=b"")
+            rebuilt.close()
             encoded = buf.getvalue()
             if not encoded or len(encoded) > MAX_SANITIZED_IMAGE_BYTES:
                 raise WorkerError("Could not read the PDF file.")

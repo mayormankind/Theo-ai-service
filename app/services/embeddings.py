@@ -33,7 +33,11 @@ logger = logging.getLogger("theograder.ai_service")
 EMBEDDING_MODEL = "text-embedding-3-small"
 EMBEDDING_DIMENSIONS = 1536
 # Cap input length to stay safely under the provider per-input limit.
-_MAX_EMBEDDING_CHARS = 6000
+# Truncation at this cap is explicit, never silent: get_embeddings_batch
+# logs it and callers (grading/similarity) surface it as needs-review /
+# a truncated_inputs count, because only the prefix was scored.
+MAX_EMBEDDING_CHARS = 6000
+_MAX_EMBEDDING_CHARS = MAX_EMBEDDING_CHARS
 _MAX_BATCH = 100
 
 
@@ -144,6 +148,10 @@ def get_embeddings_batch(texts: List[str]) -> List[List[float]]:
         return []
     if len(texts) > _MAX_BATCH:
         raise EmbeddingError("Embedding batch too large")
+    truncated = sum(1 for t in texts if t and len(t) > MAX_EMBEDDING_CHARS)
+    if truncated:
+        logger.warning("embedding_input_truncated count=%s limit=%s",
+                       truncated, MAX_EMBEDDING_CHARS)
 
     embeddings: list = [None] * len(texts)
     uncached_texts: list[str] = []

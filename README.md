@@ -124,7 +124,7 @@ The frontend adds a second layer of protection before persistence: it rejects Un
 
 The wider TheoGrader pilot used five real FUTA scripts and reported MAE 4.05 marks on 20-mark questions, 79.75% agreement/accuracy against lecturer marks, mean signed error +2.77 and average similarity 64.42%. That is a small feasibility result, not proof that the service is ready for unsupervised high-stakes grading.
 
-Current limits include English theoretical answers, handwriting and scan quality, unclear headings, page-order problems, calculations and diagrams. Upload compression happens neither in this service nor in the frontend yet; files are processed as uploaded, subject to this service's 20 MB file cap, 30-page PDF cap and image dimension caps.
+Current limits include English theoretical answers, handwriting and scan quality, unclear headings, page-order problems, calculations and diagrams. Upload compression happens neither in this service nor in the frontend yet; files are processed as uploaded, subject to this service's 20 MB file cap, 30-page PDF cap and image dimension caps (10000 px per side / 12 megapixels).
 
 ## API endpoints
 
@@ -168,11 +168,14 @@ Field names below are illustrative of the current response model; use `app/model
       "review_reason": null
     }
   ],
-  "segmentation_warnings": []
+  "segmentation_warnings": [],
+  "ocr_warnings": []
 }
 ```
 
 Retryable provider or segmentation failures return an error response rather than a successful all-zero grade. Invalid rubric input should be treated as a client/input error, not retried blindly.
+
+OCR truncation (provider output-token cap or the per-page/total char caps), a failed page, and `[illegible]` passages are returned in `ocr_warnings` (and as whole-script `segmentation_warnings`) and set `needs_review` on **every** question, because the page-to-question mapping is unknown: a partially transcribed script is never a silent clean grade. The `/ocr` response carries the same `warnings`, `needs_review` and `truncated` fields. An answer longer than the 6000-char embedding cap is scored on its prefix only and flagged `embedding_input_truncated` with `needs_review`; `/similarity` reports `truncated_inputs`/`needs_review` likewise.
 
 ## Tech stack
 
@@ -291,7 +294,7 @@ shared secret.
   addresses and redirect chains are unreachable through this service.
 - Uploads are capped (20 MB file / 21 MB request by default), sniffed by
   magic bytes (PDF/JPEG/PNG/WebP), PDFs are limited to 30 pages and images
-  to 10000 px per side / 40 megapixels. Request bodies (including chunked
+  to 10000 px per side / 12 megapixels. Request bodies (including chunked
   bodies without `Content-Length`) are counted and rejected with 413
   **before** the application runs, so truncated data is never processed.
   PDFs are rendered and OCR'd one page at a time under per-page and total
@@ -307,15 +310,25 @@ shared secret.
   timed-out/oversized parser process groups are killed and reaped, not
   left as zombies. PDF content-stream size is
   bounded before text extraction expands it. Uploaded images are
-  re-encoded from decoded pixels (EXIF/GPS/metadata stripped) before
-  reaching the provider. Text, rubric, question, batch and label counts are
+  rebuilt from decoded pixels only before reaching the provider:
+  saving the decoded image object carried `img.info` into the encoder
+  (a JPEG comment and a PNG ICC profile survived), so the sanitiser
+  constructs a new image from the raw pixel buffer with empty info
+  and explicit empty EXIF/ICC/comment/XMP encoder arguments. Tests
+  prove comment/ICC/EXIF/text/XMP markers are absent for JPEG, PNG
+  and WebP. Text, rubric, question, batch and label counts are
   bounded; question labels must match a strict grammar
   (`1`, `2a`, `3.b`) and travel to the model as JSON data, never inside
   the system prompt.
 - Unauthenticated, authenticated and health traffic have **separate**
-  per-IP rate buckets (plus global caps), so an unauthenticated flood
-  from a shared egress address cannot lock out the secret-holding
-  frontend. Rate-limiter memory is hard-bounded (LRU buckets with TTL
+  per-IP rate buckets and **separate global caps** (including an
+  unauthenticated global cap, so a distributed failed-secret flood
+  under every per-IP limit is still bounded), so an unauthenticated
+  flood from a shared egress address cannot lock out the
+  secret-holding frontend. Rate/provider windows are in-process and
+  reset on restart; that is bounded by running uvicorn without
+  `--limit-max-requests` (no attacker-forced restart), the single
+  worker, and the provider-side spend cap below. Rate-limiter memory is hard-bounded (LRU buckets with TTL
   pruning). The concurrency slot is acquired **before** the body is read,
   the body has its own read deadline, the overall deadline runs from
   request start, and a timed-out request keeps its slot until its worker
@@ -354,6 +367,31 @@ shared secret.
   reduces prompt injection risk; it does not make model output
   trustworthy, so lecturer review remains the control for scores.
 
+### Instance sizing (joint memory budget)
+
+Peak memory is a joint product, not a per-cap property: concurrency
+multiplies everything a heavy request holds. The caps are therefore
+sized together for a **1 GiB minimum instance** (the compose
+`mem_limit`); a 512 MiB instance does not fit the worst case and the
+plan/host choice is a separate platform gate (see `render.yaml`).
+
+| Term | Allowance |
+|---|---:|
+| Parent baseline (interpreter, FastAPI/OpenAI/numpy, embedding cache ≤512 entries, rate buckets ≤2000/stage) | ~210 MiB |
+| Per heavy request, parent transient (21 MiB body + file copy + chunk join + ≤16 MiB sanitised image + base64/parser-JSON copies, partially overlapping) | ~120 MiB |
+| Per heavy request, one parser/render child RSS (12 MP image rebuild ~3 pixel copies, or 8 MP page raster; child `RLIMIT_AS` ceiling 512 MiB is a virtual cap, not RSS) | ~210 MiB |
+| Concurrency (hard cap, env cannot raise it) | 2 |
+| **Worst-case total** | **210 + 2 × (120 + 210) ≈ 870 MiB < 1 GiB** |
+
+Supporting caps: image ≤12 MP / sanitised ≤16 MiB, PDF page raster
+≤8 MP (A4 at 200 dpi is 3.74 MP, A3 7.48 MP; larger pages render at
+reduced dpi), render PNG ≤32 MiB, parser output ≤24 MiB, request body
+≤22 MiB ceiling, uvicorn `--limit-concurrency 16` (waiting connections
+do not buffer bodies in the app; the heavy slot is taken before the
+body is read). These are allowances with headroom, not a measured
+guarantee: canary the worst case (two concurrent maximum uploads) on
+the target instance before calling sizing done.
+
 ### Parser sandbox residual (read before claiming isolation)
 
 The parser/render subprocesses are **resource containment, not a
@@ -373,9 +411,10 @@ the sandbox as isolating untrusted documents from the host.
 
 ### Pillow CVE-2026-137940: time-boxed exception
 
-Checked 26 December 2026: Pillow 13.1.0 is **not available** on PyPI
-(latest is the pinned 13.0.0), so there is no fixed release to bump to
-yet. The vulnerable `ImageMath` path is not reachable here: `ImageMath`
+Checked 26 December 2026 (and re-checked in round 5 the same day):
+Pillow 13.1.0 is named as the fix in the advisory but is **not
+available** on PyPI (latest is the pinned 13.0.0, no 13.1.0 release
+files), so there is no fixed release to bump to yet. The vulnerable `ImageMath` path is not reachable here: `ImageMath`
 is never imported or used anywhere in `app/` (grep-verified, and a
 regression test asserts it), and all Pillow decoding of untrusted bytes
 runs in the rlimited parser subprocess above. This exception expires
@@ -390,7 +429,12 @@ Student script images/text and rubric text are sent to OpenAI for OCR,
 segmentation fallback, rubric extraction and embeddings. The endpoint is
 pinned in code to `https://api.openai.com/v1`: `OPENAI_BASE_URL`, if set,
 must be exactly that value, and `OPENAI_ORG_ID`/`OPENAI_PROJECT_ID` must
-be unset, or the provider fails closed. That stops env-based redirection
+be unset, or the provider fails closed. The HTTP transport is built
+with `trust_env=False`, certificate verification on and redirects
+off, so proxy/CA environment variables (`HTTP_PROXY`,
+`HTTPS_PROXY`, `ALL_PROXY`, `SSL_CERT_FILE`, ...) are ignored and
+cannot route the key or student data through a proxy with a custom
+CA despite the pinned host. That stops env-based redirection
 of the key and student data to another host or project; it does not
 change OpenAI-side retention. Before processing real scripts, the
 operator must confirm in the OpenAI dashboard, for the dedicated

@@ -110,29 +110,37 @@ _BOILERPLATE_PREFIXES = [
 # The rubric-aware filter (see segment_answers) is the real safety net against
 # false positives such as a "2000" year or a "1. 2. 3." list *inside* an answer
 # body, so this pattern can afford to be generous.
+# Whitespace in the marker grammar is bounded and horizontal only.
+# Unbounded whitespace quantifiers here were quadratic/cubic on
+# adversarial OCR text (200k spaces, or "question" + 100k spaces: the
+# engine backtracked through every split of the whitespace run across
+# the alternatives), and \s also matches newlines, so a marker could
+# silently consume
+# across lines. A real heading indent/gap is a few spaces; 32 leading
+# and 8 internal is generous. See round-5 timing tests.
 _LEADING_MARKER = re.compile(
-    r'^\s*(?:'
+    r'^[ \t]{0,32}(?:'
     # Q / Question / Qtn / Qn  + number + optional letter
-    r'(?:questions?|qtn|qn|q)\s*[.:\-_]?\s*(?P<qn>\d{1,2})\s*(?:\(\s*(?P<ql>[a-z])\s*\)|(?P<ql2>[a-z])(?=[\s.:)]|$))?'    r'|(?:questions?|qtn|qn|q)\s*[.:\-_]?\s*(?P<qw>one|two|three|four|five|six|seven|eight|nine|ten)\b\s*(?P<qwl>[a-z])?(?=[\s.:)]|$)'
+    r'(?:questions?|qtn|qn|q)[ \t]{0,8}[.:\-_]?[ \t]{0,8}(?P<qn>\d{1,2})[ \t]{0,8}(?:\([ \t]{0,8}(?P<ql>[a-z])[ \t]{0,8}\)|(?P<ql2>[a-z])(?=[ \t.:)]|\r?\n|$))?'    r'|(?:questions?|qtn|qn|q)[ \t]{0,8}[.:\-_]?[ \t]{0,8}(?P<qw>one|two|three|four|five|six|seven|eight|nine|ten)\b[ \t]{0,8}(?P<qwl>[a-z])?(?=[ \t.:)]|\r?\n|$)'
     # No. / Number / Ans / Answer / Sol / Solution + number
-    r'|(?:number|no|ans(?:wer)?|sol(?:ution)?)\s*[.:\-]?\s*(?P<nn>\d{1,2})\s*(?:\(\s*(?P<nl>[a-z])\s*\))?'
+    r'|(?:number|no|ans(?:wer)?|sol(?:ution)?)[ \t]{0,8}[.:\-]?[ \t]{0,8}(?P<nn>\d{1,2})[ \t]{0,8}(?:\([ \t]{0,8}(?P<nl>[a-z])[ \t]{0,8}\))?'
     # (1)  [1]  (3B)  [3b]  [AA3]  + optional (a)
-    r'|[\(\[]\s*(?:[a-z]{1,3}\s*)?(?P<pn>\d{1,2})\s*(?P<pl2>[a-z])?\s*[\)\]]\s*(?:\(\s*(?P<pl>[a-z])\s*\))?'
+    r'|[\(\[][ \t]{0,8}(?:[a-z]{1,3}[ \t]{0,8})?(?P<pn>\d{1,2})[ \t]{0,8}(?P<pl2>[a-z])?[ \t]{0,8}[\)\]][ \t]{0,8}(?:\([ \t]{0,8}(?P<pl>[a-z])[ \t]{0,8}\))?'
     # 1(a)
-    r'|(?P<bn>\d{1,2})\s*\(\s*(?P<bl>[a-z])\s*\)'
+    r'|(?P<bn>\d{1,2})[ \t]{0,8}\([ \t]{0,8}(?P<bl>[a-z])[ \t]{0,8}\)'
     # bare 1a at line start ("1a The answer..." / "1a" alone on the line).
     # The single letter must end the token, so "1st" does not match.
-    r'|(?P<en>\d{1,2})(?P<el>[a-z])(?=\s|$)'
+    r'|(?P<en>\d{1,2})(?P<el>[a-z])(?=[ \t]|\r?\n|$)'
     # 1.  1)  1:  1]  1a.  1a)  1a:  1a]
     # (number, optional single letter, required terminator; a colon directly
     # followed by a digit is a time/ratio like "1:30", not a marker)
-    r'|(?P<dn>\d{1,2})\s*(?P<dl>[a-z])?\s*(?:[.)\]]|:(?!\d))'
+    r'|(?P<dn>\d{1,2})[ \t]{0,8}(?P<dl>[a-z])?[ \t]{0,8}(?:[.)\]]|:(?!\d))'
     # roman sub-parts: (i) (ii) i) ii.
-    r'|[\(]?\s*(?P<rom>x|ix|iv|v?i{1,3}|v)\s*[\).]'
+    r'|[\(]?[ \t]{0,8}(?P<rom>x|ix|iv|v?i{1,3}|v)[ \t]{0,8}[\).]'
     # bare QUESTION/Q followed by dots/dashes (no number — inferred later),
     # or QUESTION/Q alone on the line
-    r'|(?:questions?|q)\s*[.:\-]{3,}\s*'
-    r'|(?:questions?|q)\s*[.:\-]?\s*$'
+    r'|(?:questions?|q)[ \t]{0,8}[.:\-]{3,32}[ \t]{0,8}'
+    r'|(?:questions?|q)[ \t]{0,8}[.:\-]?[ \t]{0,8}(?=\r?\n|$)'
     r')',
     re.IGNORECASE,
 )
@@ -164,17 +172,17 @@ def _strip_exam_header(raw_text: str) -> str:
     # We match: QUESTION, Question, Q<n>, Answer <n>, or bare numbers like
     # "1." "2)" "(1)" "[1]" etc. that appear at the start of a line.
     marker = re.search(
-        r'(?:^|\n)(\s*)(?:'
-        r'(?:questions?|qtn|qn|q)\s*[.:\-]{0,20}\s*(?:\d{1,2}(?:[a-z])?)?'
-        r'|(?:number|no|ans(?:wer)?|sol(?:ution)?)\s*[.:\-]?\s*\d{1,2}'
-        r'|[\(\[]\s*\d{1,2}\s*[\)\]]'
-        r'|\d{1,2}[a-z]?\s*(?:[.)\]]|:(?!\d))'
+        r'(?:^|\n)([ \t]{0,32})(?:'
+        r'(?:questions?|qtn|qn|q)[ \t]{0,8}[.:\-]{0,20}[ \t]{0,8}(?:\d{1,2}(?:[a-z])?)?'
+        r'|(?:number|no|ans(?:wer)?|sol(?:ution)?)[ \t]{0,8}[.:\-]?[ \t]{0,8}\d{1,2}'
+        r'|[\(\[][ \t]{0,8}\d{1,2}[ \t]{0,8}[\)\]]'
+        r'|\d{1,2}[a-z]?[ \t]{0,8}(?:[.)\]]|:(?!\d))'
         # bare subpart heading "1a First answer..." / "1a" alone on a line.
         # The following-word guard keeps an attempted list ("1a 2b 4") from
         # being taken as the first answer.
-        r'|\d{1,2}[a-z]\s+(?=[A-Za-z]{2,}\s)'
-        r'|(?m:\d{1,2}[a-z]\s*$)'
-        r'|(?:questions?|q)\s*[.:\-]{3,}'
+        r'|\d{1,2}[a-z][ \t]{1,8}(?=[A-Za-z]{2,}[ \t])'
+        r'|(?m:\d{1,2}[a-z][ \t]{0,8}$)'
+        r'|(?:questions?|q)[ \t]{0,8}[.:\-]{3,32}'
         r')',
         head,
         re.IGNORECASE,
@@ -188,7 +196,7 @@ def _strip_exam_header(raw_text: str) -> str:
     # Pass 2: try "For Examiner's use only" through next blank line or until
     # a strong student-answer marker appears after it.
     m = re.search(
-        r'For Examiner\'s use only(.*?)(?:\n\s*\n|\n(?=\s*(?:QUESTION|Q\s*\d|ANSWER))|\Z)',
+        r'For Examiner\'s use only(.*?)(?:\n[ \t]{0,32}\n|\n(?=[ \t]{0,32}(?:QUESTION|Q[ \t]{0,8}\d|ANSWER))|\Z)',
         head,
         re.IGNORECASE | re.DOTALL,
     )
@@ -197,7 +205,7 @@ def _strip_exam_header(raw_text: str) -> str:
 
     # Pass 3: try "NUMBERS OF THE ANSWERS" through attempted list
     m = re.search(
-        r'NUMBERS OF THE ANSWERS[^\n]*\n(?:[^\n]*\n)?\s*[0-9]+(?:\s+[0-9]+)*\s*(?:\n|$)',
+        r'NUMBERS OF THE ANSWERS[^\n]{0,200}\n(?:[^\n]{0,200}\n)?[ \t]{0,32}[0-9]{1,4}(?:[ \t]{1,8}[0-9]{1,4}){0,50}[ \t]{0,8}(?:\n|$)',
         head,
         re.IGNORECASE,
     )
@@ -228,37 +236,37 @@ def _scrub_boilerplate_lines(raw_text: str) -> str:
 
     # Patterns for lines that should be completely removed
     boilerplate_line_patterns = [
-        r'^\s*DIRECTIONS TO CANDIDATES\s*$',
-        r'^\s*NUMBERS OF THE ANSWERS.*$',
-        r'^\s*For Examiner\'s use only.*$',
-        r'^\s*Question No\.\s*Mark\s*$',
-        r'^\s*\d+\s+\d+\s*$',  # attempted list like "2  4  5"
-        r'^\s*Candidate.*Number.*$',
-        r'^\s*EXAMINATION.*$',
-        r'^\s*Title of Course.*$',
-        r'^\s*Date of Exam.*$',
-        r'^\s*Semester.*$',
-        r'^\s*Signature.*$',
-        r'^\s*FEDERAL UNIVERSITY.*$',
-        r'^\s*Write legible.*$',
-        r'^\s*Begin each answer.*$',
-        r'^\s*Cross out rough work.*$',
-        r'^\s*In your own interest.*$',
-        r'^\s*If supplementary books.*$',
-        r'^\s*In no circumstance.*$',
-        r'^\s*Write the number of the question.*$',
-        r'^\s*Do not write in either margin.*$',
-        r'^\s*Write on both sides? of the paper.*$',
-        r'^\s*Write on both side of the paper.*$',
-        r'^\s*of the paper\.?\s*$',
-        r'^\s*on both sides of the paper.*$',
-        r'^\s*on a fresh page.*$',
-        r'^\s*at the top of each page.*$',
-        r'^\s*page\s+\d+(\s+of\s+\d+)?\s*$',
-        r'^\s*question\s+no\.?\s*(mark|marks|score)?\s*$',
-        r'^\s*(name|matric(ulation)?(\s+no\.?|\s+number)?|course\s+code|course\s+title|department|faculty|level|time\s+allowed|instructions?)\s*[:\-].*$',
-        r'^\s*[A-Z]{2,4}\s?\d{3}\s*$',
-        r'^\s*\[page\s+\d+\]\s*$',
+        r'^[ \t]{0,8}DIRECTIONS TO CANDIDATES[ \t]{0,8}$',
+        r'^[ \t]{0,8}NUMBERS OF THE ANSWERS.*$',
+        r'^[ \t]{0,8}For Examiner\'s use only.*$',
+        r'^[ \t]{0,8}Question No\.[ \t]{0,8}Mark[ \t]{0,8}$',
+        r'^[ \t]{0,8}\d+[ \t]{1,8}\d+[ \t]{0,8}$',  # attempted list like "2  4  5"
+        r'^[ \t]{0,8}Candidate.*Number.*$',
+        r'^[ \t]{0,8}EXAMINATION.*$',
+        r'^[ \t]{0,8}Title of Course.*$',
+        r'^[ \t]{0,8}Date of Exam.*$',
+        r'^[ \t]{0,8}Semester.*$',
+        r'^[ \t]{0,8}Signature.*$',
+        r'^[ \t]{0,8}FEDERAL UNIVERSITY.*$',
+        r'^[ \t]{0,8}Write legible.*$',
+        r'^[ \t]{0,8}Begin each answer.*$',
+        r'^[ \t]{0,8}Cross out rough work.*$',
+        r'^[ \t]{0,8}In your own interest.*$',
+        r'^[ \t]{0,8}If supplementary books.*$',
+        r'^[ \t]{0,8}In no circumstance.*$',
+        r'^[ \t]{0,8}Write the number of the question.*$',
+        r'^[ \t]{0,8}Do not write in either margin.*$',
+        r'^[ \t]{0,8}Write on both sides? of the paper.*$',
+        r'^[ \t]{0,8}Write on both side of the paper.*$',
+        r'^[ \t]{0,8}of the paper\.?[ \t]{0,8}$',
+        r'^[ \t]{0,8}on both sides of the paper.*$',
+        r'^[ \t]{0,8}on a fresh page.*$',
+        r'^[ \t]{0,8}at the top of each page.*$',
+        r'^[ \t]{0,8}page[ \t]{1,8}\d+([ \t]{1,8}of[ \t]{1,8}\d+)?[ \t]{0,8}$',
+        r'^[ \t]{0,8}question[ \t]{1,8}no\.?[ \t]{0,8}(mark|marks|score)?[ \t]{0,8}$',
+        r'^[ \t]{0,8}(name|matric(ulation)?([ \t]{1,8}no\.?|[ \t]{1,8}number)?|course[ \t]{1,8}code|course[ \t]{1,8}title|department|faculty|level|time[ \t]{1,8}allowed|instructions?)[ \t]{0,8}[:\-].*$',
+        r'^[ \t]{0,8}[A-Z]{2,4}[ \t]{0,4}\d{3}[ \t]{0,8}$',
+        r'^[ \t]{0,8}\[page[ \t]{1,8}\d+\][ \t]{0,8}$',
     ]
 
     compiled = _compiled_boilerplate_res(boilerplate_line_patterns)
@@ -351,10 +359,10 @@ def _normalise_circled_digits(text: str) -> str:
 
 
 _ATTEMPTED_HEADING_RE = re.compile(
-    r'(?:numbers?\s+of\s+(?:the\s+)?answers?'
-    r'|questions?\s+attempted'
-    r'|attempted\s+questions?'
-    r'|answers?\s+attempted)',
+    r'(?:numbers?[ \t]{1,8}of[ \t]{1,8}(?:the[ \t]{1,8})?answers?'
+    r'|questions?[ \t]{1,8}attempted'
+    r'|attempted[ \t]{1,8}questions?'
+    r'|answers?[ \t]{1,8}attempted)',
     re.IGNORECASE,
 )
 
@@ -414,7 +422,7 @@ def _attempted_block_span(raw_text: str):
             # standard descriptive wording.
             rest = line[heading.end() - line_start:]
             rest = re.sub(
-                r'in\s+the\s+order\s+in\s+which\s+they\s+have\s+been\s+written',
+                r'in[ \t]{1,8}the[ \t]{1,8}order[ \t]{1,8}in[ \t]{1,8}which[ \t]{1,8}they[ \t]{1,8}have[ \t]{1,8}been[ \t]{1,8}written',
                 " ",
                 rest,
                 flags=re.IGNORECASE,
@@ -474,7 +482,9 @@ def _match_leading_marker_detailed(line: str):
     QUESTION/Q header. The kind drives the merged-answer guardrails: a
     rejected strong heading inside another answer is far more suspicious
     than a bare list number."""
-    m = _LEADING_MARKER.match(line)
+    # Only the bounded head of a line can be a marker; never hand the
+    # regex a 200k-char line to backtrack over.
+    m = _LEADING_MARKER.match(line[:256])
     if not m:
         return None
     if m.group("qn"):
@@ -547,24 +557,24 @@ def _detect_markers(raw_text: str):
 
 _WORD_NUMBERS = {"one":"1","two":"2","three":"3","four":"4","five":"5","six":"6","seven":"7","eight":"8","nine":"9","ten":"10"}
 _EMBEDDED_STRONG_RE = re.compile(
-    r'(?P<word>QUESTION|Question|Qtn|Qn|Q)\s*[.:\-_]?\s*'
+    r'(?P<word>QUESTION|Question|Qtn|Qn|Q)[ \t]{0,8}[.:\-_]?[ \t]{0,8}'
     r'(?P<num>\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)'
-    r'\s*(?:\(\s*(?P<l1>[a-zA-Z])\s*\)|(?P<l2>[a-zA-Z])(?=[\s.:)\]]|$))?'
-    r'(?P<punct>\s*[:.\-\u2013\u2014])?'
+    r'[ \t]{0,8}(?:\([ \t]{0,8}(?P<l1>[a-zA-Z])[ \t]{0,8}\)|(?P<l2>[a-zA-Z])(?=[ \t.:)\]]|\r?\n|$))?'
+    r'(?P<punct>[ \t]{0,8}[:.\-\u2013\u2014])?'
 )
 _EMBEDDED_BRACKET_RE = re.compile(
-    r'[\(\[]\s*(?:[A-Za-z]{1,3}\s*)?(?P<num>\d{1,2})\s*(?P<letter>[a-zA-Z])?\s*[\)\]]'
+    r'[\(\[][ \t]{0,8}(?:[A-Za-z]{1,3}[ \t]{0,8})?(?P<num>\d{1,2})[ \t]{0,8}(?P<letter>[a-zA-Z])?[ \t]{0,8}[\)\]]'
 )
 _EMBEDDED_SUBPART_RE = re.compile(
-    r'(?<![\w.])(?P<num>\d{1,2})(?P<letter>[a-zA-Z])\s*[.)]\s+(?=[A-Z])'
+    r'(?<![\w.])(?P<num>\d{1,2})(?P<letter>[a-zA-Z])[ \t]{0,8}[.)][ \t]{1,8}(?=[A-Z])'
 )
 
 def _normalise_markdown_headings(text: str) -> str:
     """OCR sometimes emits markdown around headings (**QUESTION 1**, ## Q2).
     Strip only heading decoration so line-leading detection can see them."""
-    text = re.sub(r'(?m)^[ \t]*(?:#{1,6}[ \t]+|>[ \t]+)', '', text)
-    text = re.sub(r'(?m)^[ \t]*(?:\*\*|__)(?=[^\n]{0,160}?(?:question|q\s*\d|\d{1,2}[a-zA-Z]?\s*[.)]))', '', text, flags=re.IGNORECASE)
-    text = re.sub(r'(?m)(\*\*|__)[ \t]*$', '', text)
+    text = re.sub(r'(?m)^[ \t]{0,32}(?:#{1,6}[ \t]{1,8}|>[ \t]{1,8})', '', text)
+    text = re.sub(r'(?m)^[ \t]{0,32}(?:\*\*|__)(?=[^\n]{0,160}?(?:question|q[ \t]{0,8}\d|\d{1,2}[a-zA-Z]?[ \t]{0,8}[.)]))', '', text, flags=re.IGNORECASE)
+    text = re.sub(r'(?m)(\*\*|__)[ \t]{0,32}$', '', text)
     return text
 
 def _embedded_markers(raw_text: str, line_starts: set):
@@ -692,9 +702,9 @@ def _attempted_warnings(attempted: List[str], segments: dict) -> List[dict]:
 
 
 _MIDLINE_STRONG_RE = re.compile(
-    r'\b(?:questions?|q)\s*[.:\-]?\s*(\d{1,2})([a-z])?\b', re.IGNORECASE
+    r'\b(?:questions?|q)[ \t]{0,8}[.:\-]?[ \t]{0,8}(\d{1,2})([a-z])?\b', re.IGNORECASE
 )
-_MIDLINE_BARE_RE = re.compile(r'(?<![\w.])(\d{1,2})\.\s+(?=\S)')
+_MIDLINE_BARE_RE = re.compile(r'(?<![\w.])(\d{1,2})\.[ \t]{1,8}(?=\S)')
 
 
 def _merged_answer_warnings(
@@ -1308,7 +1318,7 @@ def intelligent_segmentation_fallback(
         open_tag = f"<untrusted_script_{nonce}>"
         close_tag = f"</untrusted_script_{nonce}>"
         safe_text = re.sub(
-            r"</?untrusted_script[^>]*>", "[tag removed]", raw_text,
+            r"</?untrusted_script[^>\n]{0,64}>", "[tag removed]", raw_text,
             flags=re.IGNORECASE,
         )
         user_parts = []

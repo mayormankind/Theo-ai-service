@@ -7,6 +7,7 @@ import re
 
 from app.models.response_models import (
     GradeResponse,
+    OcrWarning,
     QuestionResult,
     SegmentationWarning,
 )
@@ -17,7 +18,7 @@ from app.services.segmentation_service import (
     SegmentationError,
 )
 from app.services.embedding_service import get_embeddings
-from app.services.embeddings import EmbeddingError
+from app.services.embeddings import MAX_EMBEDDING_CHARS, EmbeddingError
 from app.services.scoring_service import calculate_similarity, calculate_final_score
 from app.services.provider import ProviderUnavailable
 from app.utils.text_preprocessing import extract_student_id, clean_ocr_output
@@ -34,7 +35,7 @@ MAX_TOTAL_POINTS = 500
 MAX_QUESTION_KEY_CHARS = 64
 MAX_POINT_CHARS = 2_000
 
-_QUESTION_PREFIX_RE = re.compile(r'^(?:question\s*|q)', re.IGNORECASE)
+_QUESTION_PREFIX_RE = re.compile(r'^(?:question[ \t]{0,8}|q)', re.IGNORECASE)
 
 def normalize_question_label(s: str) -> str:
     """
@@ -152,9 +153,25 @@ async def grade_endpoint(
                 detail="Rubric question has no positive maximum mark",
             )
 
-    # Use pre-extracted text if provided, 
+    ocr_warnings = []
+    # Use pre-extracted text if provided,
     # otherwise run OCR on the file
     if extracted_text and extracted_text.strip():
+        # Text the caller OCR'd earlier can still carry our failure /
+        # illegible markers; propagate them instead of grading clean.
+        if "EXTRACTION FAILED" in extracted_text:
+            ocr_warnings.append({
+                "code": "ocr_page_failed", "page": None,
+                "reason": "OCR failed for at least one page; that page "
+                          "was not transcribed and any answer on it is "
+                          "ungraded."})
+        illegible = extracted_text.lower().count("[illegible]")
+        if illegible:
+            ocr_warnings.append({
+                "code": "ocr_low_quality", "page": None,
+                "reason": f"OCR marked {illegible} passage(s) illegible; "
+                          "the transcript may not faithfully represent "
+                          "the script."})
         raw_text, student_id = await run_heavy_sync(
             _clean_and_identify, extracted_text.strip())
     elif file:
@@ -168,6 +185,21 @@ async def grade_endpoint(
             raise HTTPException(status_code=400, detail=str(exc))
         except ProviderUnavailable:
             raise HTTPException(status_code=503, detail="OCR provider unavailable")
+        for warning in ocr_result.get("warnings") or []:
+            if (isinstance(warning, dict)
+                    and isinstance(warning.get("code"), str)
+                    and isinstance(warning.get("reason"), str)):
+                page = warning.get("page")
+                ocr_warnings.append({
+                    "code": warning["code"][:64],
+                    "page": page if isinstance(page, int)
+                    and not isinstance(page, bool) else None,
+                    "reason": warning["reason"][:500],
+                })
+        if ocr_result.get("needs_review") and not ocr_warnings:
+            ocr_warnings.append({
+                "code": "ocr_low_quality", "page": None,
+                "reason": "OCR quality was flagged for lecturer review."})
         raw_text, student_id = await run_heavy_sync(
             _clean_and_identify, ocr_result.get("extracted_text", ""))
     else:
@@ -177,8 +209,11 @@ async def grade_endpoint(
         )
 
     if not raw_text:
-        return GradeResponse(
-            student_id="UNKNOWN", questions=[]
+        # No usable transcript is a retryable failure, never an empty
+        # grade the frontend could persist as zero.
+        raise HTTPException(
+            status_code=503,
+            detail="No usable script text — script not graded",
         )
 
     from app.config.constants import (
@@ -203,6 +238,19 @@ async def grade_endpoint(
             status_code=503,
             detail="Segmentation unavailable — script not graded",
         )
+
+    # OCR truncation/failure/low-quality is whole-script: the page to
+    # question mapping is unknown, so every question is needs_review
+    # (via the whole-script warning path in _review_for) and the
+    # warnings are also returned explicitly as ocr_warnings.
+    for warning in ocr_warnings:
+        segmentation_warnings.append({
+            "code": warning["code"],
+            "question": None,
+            "suspected_merged_into": None,
+            "reason": warning["reason"],
+        })
+    embedding_warnings = []
 
     # Defence in depth: substantial text with no recognised answer
     # segment must never grade as all-zero, whatever the segmenter
@@ -323,6 +371,22 @@ async def grade_endpoint(
             continue
 
         clean_student_answer = answer_text
+        if len(clean_student_answer) > MAX_EMBEDDING_CHARS:
+            # Only the prefix is embedded/scored; say so on the result
+            # instead of silently grading a truncated answer as clean.
+            reason = (
+                "This answer exceeded the embedding length limit and "
+                "only its first part was scored; check the full answer "
+                "before finalising.")
+            needs_review = True
+            review_reason = (
+                f"{review_reason} {reason}" if review_reason else reason)
+            embedding_warnings.append({
+                "code": "embedding_input_truncated",
+                "question": target,
+                "suspected_merged_into": None,
+                "reason": reason,
+            })
 
         # Get embeddings concurrently.
         # If the embedding provider fails, abort the whole request with 503
@@ -379,6 +443,7 @@ async def grade_endpoint(
         questions=results,
         segmentation_warnings=[
             SegmentationWarning(**warning)
-            for warning in segmentation_warnings
+            for warning in segmentation_warnings + embedding_warnings
         ],
+        ocr_warnings=[OcrWarning(**warning) for warning in ocr_warnings],
     )

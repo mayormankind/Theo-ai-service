@@ -168,9 +168,17 @@ class SsrfRemovalTests(SecurityTestCase):
         app_dir = pathlib.Path(__file__).resolve().parent.parent / "app"
         for path in app_dir.rglob("*.py"):
             source = path.read_text(encoding="utf-8")
-            self.assertNotIn("httpx", source, str(path))
-            self.assertNotIn("requests.get", source, str(path))
-            self.assertNotIn("urlopen", source, str(path))
+            # Round 5: httpx2 appears only in provider.py, only to
+            # construct the pinned, trust_env=False transport handed to
+            # the OpenAI SDK. It must never fetch a caller URL itself.
+            if path.name != "provider.py":
+                self.assertNotIn("httpx", source, str(path))
+            for fetch in ("httpx.get", "httpx.post", "httpx.request",
+                          "httpx2.get", "httpx2.post", "httpx2.request",
+                          "requests.get", "urlopen"):
+                self.assertNotIn(fetch, source, str(path))
+        provider_source = (app_dir / "services" / "provider.py").read_text()
+        self.assertIn("trust_env=False", provider_source)
 
 
 class CapTests(SecurityTestCase):

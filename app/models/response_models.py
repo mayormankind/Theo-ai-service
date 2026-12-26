@@ -34,7 +34,16 @@ class QuestionResult(BaseModel):
     needs_review: bool = False
     review_reason: Optional[str] = None
 
+class OcrWarning(BaseModel):
+    """OCR truncation/failure/low-quality flag. Any entry here means
+    every question in the grade response is needs_review: the page to
+    question mapping is unknown, so no question can be called clean."""
+    code: str
+    page: Optional[int] = None
+    reason: str
+
 class GradeResponse(BaseModel):
     student_id: Optional[str] = "UNKNOWN"
     questions: List[QuestionResult]
     segmentation_warnings: List[SegmentationWarning] = []
+    ocr_warnings: List[OcrWarning] = []

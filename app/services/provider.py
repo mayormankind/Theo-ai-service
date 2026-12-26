@@ -20,6 +20,7 @@ class ProviderUnavailable(RuntimeError):
 
 
 _client = None
+_http_client = None
 
 
 # The only provider endpoint this service may talk to. The OpenAI SDK
@@ -46,8 +47,34 @@ def _validated_base_url() -> str:
     return ALLOWED_OPENAI_BASE_URL
 
 
+def _provider_http_client(timeout: float):
+    """HTTP transport with environment trust disabled.
+
+    Pinning the base URL is not enough on its own: the SDK's default
+    httpx client reads proxy variables (HTTP_PROXY/HTTPS_PROXY/
+    ALL_PROXY/NO_PROXY) and CA overrides (SSL_CERT_FILE/SSL_CERT_DIR)
+    from the environment, so a stray or hostile env value could route
+    the API key and student data through a proxy with a custom CA
+    despite the pinned host. trust_env=False ignores all of it,
+    verify=True keeps certificate checking on, redirects are not
+    followed to another host, and connections are bounded to the
+    service concurrency. A deployment that genuinely needs a proxy
+    must change this in code, deliberately, not via env."""
+    import httpx2
+
+    return httpx2.Client(
+        trust_env=False,
+        verify=True,
+        follow_redirects=False,
+        timeout=httpx2.Timeout(timeout, connect=min(10.0, timeout)),
+        limits=httpx2.Limits(max_connections=4,
+                             max_keepalive_connections=2,
+                             keepalive_expiry=30.0),
+    )
+
+
 def get_openai_client():
-    global _client
+    global _client, _http_client
     if _client is not None:
         return _client
     api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
@@ -61,8 +88,10 @@ def get_openai_client():
         if not math.isfinite(timeout):
             timeout = 60.0
         timeout = max(5.0, min(timeout, 300.0))
+        _http_client = _provider_http_client(timeout)
         _client = OpenAI(api_key=api_key, base_url=base_url,
-                         timeout=timeout, max_retries=0)
+                         timeout=timeout, max_retries=0,
+                         http_client=_http_client)
     except ProviderUnavailable:
         raise
     except Exception as exc:  # never log the key or provider payload
@@ -72,8 +101,14 @@ def get_openai_client():
 
 
 def reset_provider_client_for_tests() -> None:
-    global _client
+    global _client, _http_client
     _client = None
+    if _http_client is not None:
+        try:
+            _http_client.close()
+        except Exception:
+            pass
+        _http_client = None
 
 
 def log_provider_error(event: str, exc: Exception) -> None:
@@ -97,8 +132,10 @@ def log_provider_error(event: str, exc: Exception) -> None:
 # anchored at request start (body read and queue wait included), and a
 # process-wide rolling cap bounds total spend per hour across requests,
 # so rotating callers cannot drain the provider account either. The
-# global cap is in-process (single worker, see Dockerfile); a
-# multi-instance deployment also needs a provider-side spend limit.
+# global cap is in-process (single worker, see Dockerfile) and resets
+# on restart: bounded by running uvicorn without --limit-max-requests
+# (no attacker-forced restart) and by the provider-side spend limit,
+# which a multi-instance deployment needs in any case.
 import contextvars
 import threading
 import time as _time
@@ -132,10 +169,22 @@ def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
 
 
 def estimate_text_cost(*texts: str, output_token_cap: int = 0) -> int:
-    """Conservative token estimate: ~4 chars/token plus the output cap
-    the caller sets on the provider call. Never zero for a real call."""
-    chars = sum(len(t or "") for t in texts)
-    return max(1, chars // 4 + max(0, int(output_token_cap)))
+    """Conservative token estimate plus the output cap the caller sets
+    on the provider call. Never zero for a real call.
+
+    ASCII is ~4 chars/token, but non-ASCII text tokenises far denser
+    (CJK/emoji/Arabic are roughly a token per character or more), so
+    chars//4 alone let Unicode input under-reserve its real spend by
+    ~4x. Each non-ASCII character therefore counts as a full unit.
+    Counting via an ASCII encode keeps this C-speed on 200k chars and
+    treats lone surrogates from JSON as non-ASCII instead of raising."""
+    units = 0
+    for text in texts:
+        text = text or ""
+        ascii_chars = len(text.encode("ascii", "ignore"))
+        non_ascii_chars = len(text) - ascii_chars
+        units += ascii_chars // 4 + non_ascii_chars
+    return max(1, units + max(0, int(output_token_cap)))
 
 
 def estimate_image_cost(image_bytes_len: int = 0,
