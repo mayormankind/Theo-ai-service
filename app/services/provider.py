@@ -222,7 +222,17 @@ def estimate_image_cost(image_bytes_len: int = 0,
     to file bytes, which a caller could inflate or deflate
     independently of provider billing; page geometry/aspect is
     bounded upstream (render pixel cap), so the worst-case tile
-    count for a normal page is the honest reserve."""
+    count for a normal page is the honest reserve.
+
+    Known remaining low (round-8, documented not fixed): an
+    extreme-aspect image (very wide/short or tall/narrow, within the
+    upstream dimension/pixel caps) tiles into more than 6 tiles
+    under the provider scheme, so this flat reserve under-counts
+    that call. Call sites do not currently receive image dimensions
+    (sanitise/render return bytes only), so a dimension-aware
+    reserve needs that plumbing; until then the per-request/global
+    caps and the provider-side spend limit are the backstop, and
+    normal exam-page aspects are reserved honestly."""
     return (_IMAGE_BASE_TOKENS
             + _IMAGE_WORST_CASE_TILES * _IMAGE_TILE_TOKENS
             + max(0, int(output_token_cap)))

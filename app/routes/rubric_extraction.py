@@ -14,7 +14,7 @@ import logging
 import re
 from typing import List, Optional
 
-from fastapi import APIRouter, File, Form, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.services.provider import (
@@ -199,7 +199,13 @@ def _validate_parts(rubric: ExtractedRubric) -> None:
     instead of persisting as a rubric that grades everything 0."""
     if not rubric.questions:
         raise ValueError("Invalid model response")
-    if rubric.totalMarks <= 0:
+    if rubric.totalMarks <= 0 or not rubric.title.strip():
+        raise ValueError("Invalid model response")
+    # Total must be the sum of question maxima (small tolerance for
+    # fractional marks): a mismatch is a partial/misread extraction,
+    # and persisting it would scale every grade wrongly.
+    maxima = sum(q.maxScore for q in rubric.questions)
+    if abs(rubric.totalMarks - maxima) > max(0.01, maxima * 0.001):
         raise ValueError("Invalid model response")
     seen = set()
     for question in rubric.questions:
@@ -207,12 +213,18 @@ def _validate_parts(rubric: ExtractedRubric) -> None:
         if not number or number in seen:
             raise ValueError("Invalid model response")
         seen.add(number)
+        if not question.questionText.strip():
+            raise ValueError("Invalid model response")
         if not question.parts or question.maxScore <= 0:
             raise ValueError("Invalid model response")
         for idx, part in enumerate(question.parts):
             if any(not point.strip() for point in part.keyPoints):
                 raise ValueError("Invalid model response")
             if not part.keyPoints and not part.expectedAnswer.strip():
+                raise ValueError("Invalid model response")
+            if part.marks <= 0:
+                # Content-bearing part worth nothing: its concepts
+                # would silently carry no weight in grading.
                 raise ValueError("Invalid model response")
             if not part.label.strip():
                 part.label = chr(97 + idx) if idx < 26 else str(idx + 1)
@@ -335,9 +347,16 @@ async def extract_from_document(file: UploadFile = File(...)):
             return await run_heavy_sync(_extract_from_text_sync, text_content)
         return await run_heavy_sync(_extract_from_image_sync, file_bytes, kind)
     except InvalidUpload as exc:
+        if getattr(exc, "status_code", 400) >= 500:
+            # Retryable parser/resource failure: an HTTP 503 the caller
+            # can retry, not a success:false 200 that looks like a
+            # verdict on the document.
+            raise HTTPException(status_code=503,
+                                detail="Rubric extraction unavailable, please retry") from None
         return ExtractionResult(success=False, error=str(exc))
     except ProviderUnavailable:
-        return ExtractionResult(success=False, error="Rubric extraction provider unavailable")
+        raise HTTPException(status_code=503,
+                            detail="Rubric extraction provider unavailable") from None
     except Exception as exc:
         log_provider_error("rubric_extraction_failed", exc)
         return ExtractionResult(success=False, error=_GENERIC_ERROR)
@@ -353,7 +372,8 @@ async def extract_from_text(text: str = Form(...)):
     try:
         return await run_heavy_sync(_extract_from_text_sync, text)
     except ProviderUnavailable:
-        return ExtractionResult(success=False, error="Rubric extraction provider unavailable")
+        raise HTTPException(status_code=503,
+                            detail="Rubric extraction provider unavailable") from None
     except Exception as exc:
         log_provider_error("rubric_extraction_failed", exc)
         return ExtractionResult(success=False, error=_GENERIC_ERROR)

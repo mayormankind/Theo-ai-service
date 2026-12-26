@@ -142,9 +142,14 @@ _LEADING_MARKER = re.compile(
     # or QUESTION/Q alone on the line
     r'|(?:questions?|qtn|qn|q|answer)[ \t]{0,8}[.:\-]{3,32}[ \t]{0,8}'
     r'|(?:questions?|qtn|qn|q|answer)[ \t]{0,8}[.:\-]?[ \t]{0,8}(?=\r?\n|$)'
-    # bare uppercase QUESTION:/Q: heading with the answer on the same
-    # line (lowercase prose "question: ..." inside an answer is not)
-    r'|(?-i:QUESTION|Q)[ \t]{0,8}[:.\-][ \t]{1,8}'
+    # bare uppercase QUESTION:/QTN:/QN:/ANSWER:/Q: heading with the
+    # answer on the same line (round-8: ANSWER/QTN/QN were missing, so
+    # "ANSWER: ..." merged silently into the previous answer).
+    # Title/lowercase same-line forms are NOT markers here: "Answer:
+    # the value is..." is ordinary prose inside an answer, and splitting
+    # on it would move text/scores. They are warning-only instead (see
+    # _mixed_case_heading_warnings).
+    r'|(?-i:QUESTION|QTN|QN|ANSWER|Q)[ \t]{0,8}[:.\-][ \t]{1,8}'
     r')',
     re.IGNORECASE,
 )
@@ -577,7 +582,20 @@ def _normalise_markdown_headings(text: str) -> str:
     """OCR sometimes emits markdown around headings (**QUESTION 1**, ## Q2).
     Strip only heading decoration so line-leading detection can see them."""
     text = re.sub(r'(?m)^[ \t]{0,32}(?:#{1,6}[ \t]{1,8}|>[ \t]{1,8})', '', text)
-    text = re.sub(r'(?m)^[ \t]{0,32}(?:\*\*|__)(?=[^\n]{0,160}?(?:question|q[ \t]{0,8}\d|\d{1,2}[a-zA-Z]?[ \t]{0,8}[.)]))', '', text, flags=re.IGNORECASE)
+    # Round-8: qtn/qn/answer in the lookahead -- "**QTN**"/"**ANSWER**"
+    # alone on a line previously kept their decoration and merged
+    # silently, while "**QUESTION**" warned.
+    text = re.sub(r'(?m)^[ \t]{0,32}(?:\*\*|__)(?=[^\n]{0,160}?(?:questions?|qtn|qn|answer|q[ \t]{0,8}\d|\d{1,2}[a-zA-Z]?[ \t]{0,8}[.)]))', '', text, flags=re.IGNORECASE)
+    # "**ANSWER**: text": closing decoration between heading word and
+    # its punctuation would otherwise hide the same-line heading.
+    text = re.sub(
+        r'(?m)^([ \t]{0,32}(?:questions?|qtn|qn|answer|q))(?:\*\*|__)'
+        r'(?=[ \t]{0,8}[:.\-])', r'\1', text, flags=re.IGNORECASE)
+    # "**ANSWER:** text": decoration after the punctuation as well.
+    text = re.sub(
+        r'(?m)^([ \t]{0,32}(?:questions?|qtn|qn|answer|q)'
+        r'[ \t]{0,8}[:.\-])(?:\*\*|__)', r'\1', text,
+        flags=re.IGNORECASE)
     text = re.sub(r'(?m)(\*\*|__)[ \t]{0,32}$', '', text)
     return text
 
@@ -686,6 +704,57 @@ def _dedupe_warnings(warnings: List[dict]) -> List[dict]:
             seen.add(key)
             unique.append(w)
     return unique
+
+
+# Title/lowercase same-line headings ("Answer: ...", "question: ...").
+# Deliberate round-8 decision: these are warning-only, never markers.
+# At line start after answer content they may be a new unnumbered
+# answer merging into the previous one, but they are also ordinary
+# prose ("Answer: the value is..."), so splitting/assigning on them
+# could move text and change scores. A needs-review warning is the
+# safe middle: nothing is silently merged, nothing is split on prose.
+# ALL-CAPS forms are unambiguous headings and are real markers above.
+_MIXED_CASE_HEADING_RE = re.compile(
+    r'^[ \t]{0,32}(?:Question|Questions|Qtn|Qn|Answer'
+    r'|question|questions|qtn|qn|answer)'
+    r'[ \t]{0,8}[:.\-](?:\*\*|__)?[ \t]{1,8}\S'
+)
+
+
+def _mixed_case_heading_warnings(raw_text: str,
+                                 occurrence_start: int) -> List[dict]:
+    """One unlabeled_heading_unassigned warning per Title/lowercase
+    same-line heading that follows answer content. A heading before
+    any content (the script's first answer intro, or immediately
+    after its labelled heading) is not flagged: there is no previous
+    answer for it to merge into."""
+    warnings: List[dict] = []
+    seen_content = False
+    started = time.monotonic()
+    for idx, line in enumerate(raw_text.splitlines()):
+        if idx and idx % 4096 == 0:
+            _check_segmentation_deadline(started)
+        if _MIXED_CASE_HEADING_RE.match(line[:256]):
+            if seen_content and len(warnings) < _MAX_WARNINGS:
+                occurrence = occurrence_start + len(warnings) + 1
+                warnings.append(_warning(
+                    "unlabeled_heading_unassigned", None, None,
+                    f"Unnumbered heading {occurrence} (a Question/"
+                    "Answer heading with no number) could not be "
+                    "separated safely from the answer before it, so "
+                    "the text under it may be merged into another "
+                    "answer. Please check the script before "
+                    "finalising.",
+                    occurrence=occurrence))
+            continue
+        if _match_leading_marker(line):
+            # A new labelled heading: an "Answer:" intro immediately
+            # under it belongs to that question, not a merge.
+            seen_content = False
+            continue
+        if len(line.strip()) >= 10:
+            seen_content = True
+    return warnings
 
 
 def _label_found(label: str, segments: dict) -> bool:
@@ -1173,6 +1242,12 @@ def segment_answers_with_warnings(
             f"{unassigned_listed} are listed individually). Please "
             "check the script before finalising.",
             occurrence=0))
+
+    # Title/lowercase same-line headings: warning-only (see
+    # _mixed_case_heading_warnings), occurrence continuing after the
+    # bare-heading count so warnings never de-duplicate into each other.
+    inferred_warnings += _mixed_case_heading_warnings(
+        raw_text, occurrence_start=len(unlabeled))
 
     # Inferred headings were appended after the labelled ones; segment
     # boundaries only make sense in document order.

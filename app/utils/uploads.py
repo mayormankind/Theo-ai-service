@@ -106,6 +106,10 @@ def pdf_page_count(data: bytes) -> int:
         raise _from_parser_error(exc) from None
     except InvalidUpload:
         raise
+    except MemoryError:
+        # Resource failure, not a verdict on the upload: retryable.
+        raise InvalidUpload("Could not read the file.",
+                            status_code=503) from None
     except Exception:
         raise InvalidUpload("Could not read the PDF file.") from None
 
@@ -135,6 +139,10 @@ def pdf_geometry(data: bytes, last_page: int) -> list:
         raise _from_parser_error(exc) from None
     except InvalidUpload:
         raise
+    except MemoryError:
+        # Resource failure, not a verdict on the upload: retryable.
+        raise InvalidUpload("Could not read the file.",
+                            status_code=503) from None
     except Exception:
         raise InvalidUpload("Could not read the PDF file.") from None
 
@@ -158,6 +166,10 @@ def pdf_text(data: bytes, max_chars: int) -> str:
         raise _from_parser_error(exc) from None
     except InvalidUpload:
         raise
+    except MemoryError:
+        # Resource failure, not a verdict on the upload: retryable.
+        raise InvalidUpload("Could not read the file.",
+                            status_code=503) from None
     except Exception:
         raise InvalidUpload("Could not read the PDF file.") from None
 
@@ -179,6 +191,10 @@ def validate_image(data: bytes, expected_kind: str | None = None) -> tuple[int, 
         raise _from_parser_error(exc) from None
     except InvalidUpload:
         raise
+    except MemoryError:
+        # Resource failure, not a verdict on the upload: retryable.
+        raise InvalidUpload("Could not read the file.",
+                            status_code=503) from None
     except Exception:
         raise InvalidUpload("Could not read the image file.") from None
 
@@ -197,6 +213,10 @@ def sanitize_image(data: bytes, kind: str) -> bytes:
         raise _from_parser_error(exc) from None
     except InvalidUpload:
         raise
+    except MemoryError:
+        # Resource failure, not a verdict on the upload: retryable.
+        raise InvalidUpload("Could not read the file.",
+                            status_code=503) from None
     except Exception:
         raise InvalidUpload("Could not read the image file.") from None
 

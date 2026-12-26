@@ -101,6 +101,8 @@ def _pdf_reader(data: bytes):
 
     try:
         reader = pypdf.PdfReader(io.BytesIO(data))
+    except MemoryError:
+        raise
     except Exception:
         raise WorkerError("Could not read the PDF file.") from None
     if reader.is_encrypted:
@@ -109,6 +111,8 @@ def _pdf_reader(data: bytes):
     # that page-tree walking would expand in memory.
     try:
         objects = sum(len(section) for section in reader.xref.values())
+    except MemoryError:
+        raise
     except Exception:
         objects = 0
     if objects > MAX_PDF_OBJECTS:
@@ -136,6 +140,8 @@ def _check_content_streams(reader, pages) -> None:
                         raise WorkerError("Could not read the PDF file.")
         except WorkerError:
             raise
+        except MemoryError:
+            raise
         except Exception:
             continue  # extraction itself will fail safely if unreadable
 
@@ -144,6 +150,8 @@ def op_pdf_page_count(data: bytes, args: dict) -> dict:
     reader = _pdf_reader(data)
     try:
         pages = len(reader.pages)
+    except MemoryError:
+        raise
     except Exception:
         raise WorkerError("Could not read the PDF file.") from None
     return {"pages": pages}
@@ -165,6 +173,8 @@ def _inherited(page, key: str):
         seen.add(id(node))
         try:
             value = node.get(key)
+        except MemoryError:
+            raise
         except Exception:
             return None
         if value is not None:
@@ -172,6 +182,8 @@ def _inherited(page, key: str):
         try:
             parent = node.get("/Parent")
             node = parent.get_object() if parent is not None else None
+        except MemoryError:
+            raise
         except Exception:
             return None
     return None
@@ -201,6 +213,8 @@ def _box_dimensions_in(page, key: str, user_unit: float = 1.0):
             # string/name element is a malformed box, not a size.
             try:
                 item = float(item)
+            except MemoryError:
+                raise
             except Exception:
                 raise WorkerError("Could not read the PDF file.") from None
         values.append(float(item))
@@ -225,6 +239,8 @@ def _user_unit(page) -> float:
         if hasattr(raw, "get_object"):
             raw = raw.get_object()
         value = float(raw)
+    except MemoryError:
+        raise
     except Exception:
         raise WorkerError("Could not read the PDF file.") from None
     if not math.isfinite(value) or value <= 0 or value > 1000:
@@ -262,6 +278,8 @@ def op_pdf_geometry(data: bytes, args: dict) -> dict:
                     raise ValueError("rotation")
             except WorkerError:
                 raise
+            except MemoryError:
+                raise
             except Exception:
                 raise WorkerError("Could not read the PDF file.") from None
             if rotation in (90, 270):
@@ -282,6 +300,8 @@ def op_pdf_geometry(data: bytes, args: dict) -> dict:
                 raise WorkerError("PDF page size is too large.")
             geometry.append([width_in, height_in])
     except WorkerError:
+        raise
+    except MemoryError:
         raise
     except Exception:
         raise WorkerError("Could not read the PDF file.") from None
@@ -316,6 +336,8 @@ def op_pdf_text(data: bytes, args: dict) -> dict:
                 "truncated": truncated}
     except WorkerError:
         raise
+    except MemoryError:
+        raise
     except Exception:
         raise WorkerError("Could not read the PDF file.") from None
 
@@ -336,6 +358,8 @@ def _open_image(data: bytes):
         return img
     except WorkerError:
         raise
+    except MemoryError:
+        raise
     except Exception:
         raise WorkerError("Could not read the image file.") from None
 
@@ -348,6 +372,8 @@ def op_validate_image(data: bytes, args: dict) -> dict:
         img.verify()
         return {"width": width, "height": height, "format": fmt}
     except WorkerError:
+        raise
+    except MemoryError:
         raise
     except Exception:
         raise WorkerError("Could not read the image file.") from None
@@ -429,6 +455,8 @@ def op_sanitize_image(data: bytes, args: dict) -> dict:
         }
     except WorkerError:
         raise
+    except MemoryError:
+        raise
     except Exception:
         raise WorkerError("Could not read the image file.") from None
     finally:
@@ -473,6 +501,8 @@ def op_png_to_jpeg(data: bytes, args: dict) -> dict:
                 "image_b64": base64.b64encode(encoded).decode("ascii"),
             }
     except WorkerError:
+        raise
+    except MemoryError:
         raise
     except Exception:
         raise WorkerError("Could not read the PDF file.") from None

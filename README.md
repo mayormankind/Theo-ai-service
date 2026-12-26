@@ -183,6 +183,16 @@ Retryable provider or segmentation failures return an error response rather than
 
 OCR truncation (any non-`stop` provider `finish_reason` -- `length`, `content_filter`, `tool_calls`, missing or unknown -- or the per-page/total char caps), a failed page, and `[illegible]` passages are returned in `ocr_warnings` (and as whole-script `segmentation_warnings`), set `needs_review` on **every** question and on the top-level response, because the page-to-question mapping is unknown: a partially transcribed script is never a silent clean grade. The `/ocr` response carries the same `warnings`, `needs_review` and `truncated` fields; a caller that OCRs first should pass those warnings back to `/grade` as the optional `ocr_warnings` form field (JSON list) so they survive to the grade response. Rubric extraction and the segmentation fallback likewise reject any non-`stop` finish reason instead of accepting partial output, and identity extraction returns no matric from a truncated page. An answer longer than the 6000-char embedding cap is scored on its prefix only and flagged `embedding_input_truncated` with `needs_review`; `/similarity` reports `truncated_inputs`/`needs_review` likewise.
 
+Unnumbered headings are recognised alone on a line, with dots/dashes, and same-line in ALL-CAPS form (`ANSWER: ...`, `QTN - ...`, `QN. ...`, `QUESTION: ...`, including markdown `**ANSWER**`, `**QTN:** ...` and `## ANSWER`). Title/lowercase same-line forms (`Answer: ...`, `question: ...`) are deliberately warning-only, never split points: they are also ordinary prose inside an answer, so after answer content they raise `unlabeled_heading_unassigned` for lecturer review without moving text or changing scores; an `Answer:` intro immediately under its labelled heading is not flagged.
+
+Rubric extraction (`/extract/*`) returns HTTP 503 for retryable failures (provider unavailable, parser/resource upload errors) so callers can retry; non-retryable document/model problems keep the `success: false` body. Extracted rubrics are rejected when the title or a question text is blank, a content-bearing part carries zero marks, or `totalMarks` does not equal the sum of question maxima.
+
+### Known remaining lows (documented, final code round)
+
+- Extreme-aspect images (very wide/short or tall/narrow, within the dimension/pixel caps) tile into more than the flat 6-tile reserve in `estimate_image_cost`, so that one call is under-reserved against the cost caps. Call sites receive image bytes only, not dimensions; a dimension-aware reserve needs sanitise/render to return geometry. Per-request/global caps and the provider-side spend limit remain the backstop; normal exam-page aspects are reserved honestly.
+- Rubric part marks are not required to sum to their question's `maxScore` (bonus/choice allocations can legitimately differ); only the total-vs-maxima equality above is enforced.
+- Generic rubric-extraction failures (including invalid model output) still return `success: false` with HTTP 200; only the retryable classes above are 503.
+
 ## Tech stack
 
 | Layer | Choice |
