@@ -49,17 +49,21 @@ class EmbeddingError(Exception):
 
 
 def _cache_max_entries() -> int:
-    # Each entry is 1536 floats (~12KB); 2048 entries bounds the cache
-    # near 25MB regardless of env configuration.
+    # Each entry is a Python list of 1536 floats (~50KB with float
+    # objects, not the 12KB a packed array would take); the hard ceiling
+    # is the default so env cannot grow peak memory past ~25MB here.
     try:
-        return max(0, min(int(os.getenv("EMBEDDING_CACHE_MAX_ENTRIES", "512")), 2048))
+        return max(0, min(int(os.getenv("EMBEDDING_CACHE_MAX_ENTRIES", "512")), 512))
     except ValueError:
         return 512
 
 
 def _cache_ttl_seconds() -> float:
     try:
-        return max(0.0, min(float(os.getenv("EMBEDDING_CACHE_TTL_SECONDS", "3600")), 86400.0))
+        value = float(os.getenv("EMBEDDING_CACHE_TTL_SECONDS", "3600"))
+        if not math.isfinite(value):
+            return 3600.0
+        return max(0.0, min(value, 86400.0))
     except ValueError:
         return 3600.0
 

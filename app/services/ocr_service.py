@@ -10,8 +10,8 @@ transcript, and the confidence flag says so.
 from __future__ import annotations
 
 import base64
-import io
 import logging
+import math
 import time
 
 from app.services.provider import (
@@ -155,8 +155,11 @@ def _pdf_page_geometry(file_bytes: bytes, last_page: int):
     absurd page boxes before any rendering happens."""
     geometry = pdf_geometry(file_bytes, last_page)
     for width_in, height_in in geometry:
+        if not (math.isfinite(width_in) and math.isfinite(height_in)):
+            raise InvalidUpload("Could not read the PDF file.")
         if (width_in * RENDER_DPI > MAX_PAGE_DIMENSION_PX
-                or height_in * RENDER_DPI > MAX_PAGE_DIMENSION_PX):
+                or height_in * RENDER_DPI > MAX_PAGE_DIMENSION_PX
+                or width_in * height_in * 72 * 72 > MAX_PAGE_PIXELS):
             raise InvalidUpload("PDF page size is too large.")
     return geometry
 
@@ -205,20 +208,26 @@ def _render_pdf_page(file_bytes: bytes, page: int, dpi: int,
         )
     except ParserError:
         raise InvalidUpload("Could not read the PDF file.") from None
-    from PIL import Image
+    # PNG -> JPEG conversion runs in the parser sandbox, not here: the
+    # PNG is poppler's rendering of an attacker PDF, and Pillow must not
+    # decode untrusted bytes in the process holding the secrets.
+    from app.utils.parser_sandbox import run_parser
 
-    Image.MAX_IMAGE_PIXELS = MAX_PAGE_PIXELS
     try:
-        with Image.open(io.BytesIO(png_bytes)) as img:
-            if img.width * img.height > MAX_PAGE_PIXELS * 1.05:
-                raise InvalidUpload("PDF page image is too large.")
-            buf = io.BytesIO()
-            img.convert("RGB").save(buf, format="JPEG", quality=88)
-            return buf.getvalue()
+        result = run_parser(
+            "png_to_jpeg", png_bytes,
+            {"max_pixels": int(MAX_PAGE_PIXELS * 1.05)},
+        )
+        if result.get("format") != "jpeg":
+            raise InvalidUpload("Could not read the PDF file.")
+        jpeg_bytes = base64.b64decode(result["image_b64"], validate=True)
     except InvalidUpload:
         raise
     except Exception:
         raise InvalidUpload("Could not read the PDF file.") from None
+    if not jpeg_bytes or sniff_kind(jpeg_bytes) != "jpeg":
+        raise InvalidUpload("Could not read the PDF file.")
+    return jpeg_bytes
 
 
 def iter_file_page_images(file_bytes: bytes, filename: str = "upload.pdf",

@@ -4,7 +4,11 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
     environment:
-      ENVIRONMENT: development
+      # Production even for local compose: ENVIRONMENT=development here
+      # previously risked the dev auth bypass if the secret was missing.
+      # Local no-secret development is uvicorn + ALLOW_DEV_AUTH_BYPASS=1
+      # outside a container only (see README).
+      ENVIRONMENT: production
       OPENAI_API_KEY: ${OPENAI_API_KEY:?set OPENAI_API_KEY in your shell or .env}
       AI_SERVICE_SHARED_SECRET: ${AI_SERVICE_SHARED_SECRET:?set a 32+ character secret}
     restart: unless-stopped

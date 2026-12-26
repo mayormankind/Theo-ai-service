@@ -275,7 +275,10 @@ shared secret.
   is not accepted: repeated-character, short-period, placeholder, word
   phrase and keyboard-walk secrets also fail closed. In production a
   missing/weak secret fails closed with 503; a wrong secret gets 401.
-  Local development may omit it only with `ENVIRONMENT=development`.
+  Local development may omit it only outside a container/platform, with
+  `ENVIRONMENT=development` **and** `ALLOW_DEV_AUTH_BYPASS=1` explicitly
+  set. `ENVIRONMENT=development` alone no longer bypasses anything, and
+  the shipped `docker-compose.yml` sets `ENVIRONMENT=production`.
   Generate the secret randomly (`openssl rand -hex 32`).
 - No CORS by default. Setting `FRONTEND_ORIGIN` to one exact HTTPS origin
   enables CORS for that origin only, without credentials. Preflight is
@@ -293,8 +296,16 @@ shared secret.
   **before** the application runs, so truncated data is never processed.
   PDFs are rendered and OCR'd one page at a time under per-page and total
   pixel budgets, per-page render deadlines and a cumulative render
-  budget. PDF/image parsing runs in a subprocess with CPU/memory/file
-  rlimits and no secrets in its environment; PDF content-stream size is
+  budget. PDF/image parsing (including the Pillow PNG-to-JPEG conversion
+  of poppler-rendered pages) runs in a subprocess with
+  CPU/memory/file/process-count (`RLIMIT_NPROC`) rlimits, no core dumps,
+  no-new-privs and no secrets in its environment; the parent process is
+  marked non-dumpable (`PR_SET_DUMPABLE=0`) so a same-UID parser child
+  cannot ptrace it or read its `/proc/<pid>/mem`/`environ`. PDF
+  MediaBox **and** CropBox geometry are finite-checked and
+  pixel-budgeted in the sandbox (a NaN box is a 400, never a 500), and
+  timed-out/oversized parser process groups are killed and reaped, not
+  left as zombies. PDF content-stream size is
   bounded before text extraction expands it. Uploaded images are
   re-encoded from decoded pixels (EXIF/GPS/metadata stripped) before
   reaching the provider. Text, rubric, question, batch and label counts are
@@ -318,8 +329,11 @@ shared secret.
   `X-Forwarded-For` headers, never the spoofable first entry. Tune with
   the env vars in `.env.example` if a legitimate batch hits them.
 - Every request carries a provider budget: call cap
-  (`PROVIDER_MAX_CALLS_PER_REQUEST`, default 80), estimated cost cap
-  (`PROVIDER_MAX_COST_UNITS_PER_REQUEST`, ~tokens including output caps)
+  (`PROVIDER_MAX_CALLS_PER_REQUEST`, default 100), estimated cost cap
+  (`PROVIDER_MAX_COST_UNITS_PER_REQUEST`, default 600000, ~tokens
+  including output caps; sized for the legitimate maximum of 30-page
+  OCR with retries + segmentation fallback + a 50-question/500-point
+  rubric, ~91 calls / ~502k units)
   and a deadline anchored at request start. A process-wide rolling
   hourly cap (`PROVIDER_GLOBAL_COST_UNITS_PER_HOUR` /
   `PROVIDER_GLOBAL_CALLS_PER_HOUR`) bounds total spend across callers.
@@ -339,6 +353,52 @@ shared secret.
   validated for dimension, index and finite values before use. This
   reduces prompt injection risk; it does not make model output
   trustworthy, so lecturer review remains the control for scores.
+
+### Parser sandbox residual (read before claiming isolation)
+
+The parser/render subprocesses are **resource containment, not a
+security boundary**. They run as the **same UID** as the parent, in the
+same network namespace, with no seccomp filter. A compromised parser
+(pypdf/Pillow/poppler bug) therefore can still: open network connections
+(no egress restriction), signal same-UID processes, read any
+world-readable file, and attack the kernel. What the current controls
+do buy: no secrets in the child environment, a non-dumpable parent (so
+ptrace and `/proc/<parent>/mem`/`environ` reads are refused by the
+kernel despite the shared UID), CPU/memory/file/process-count rlimits,
+a hard deadline with process-group kill and reaping, and capped output.
+True isolation needs a platform change this repo cannot make alone: a
+separate UID (or user namespace), a network namespace with no egress,
+and ideally seccomp, per parser invocation. Until then, do not describe
+the sandbox as isolating untrusted documents from the host.
+
+### Pillow CVE-2026-137940: time-boxed exception
+
+Checked 26 December 2026: Pillow 13.1.0 is **not available** on PyPI
+(latest is the pinned 13.0.0), so there is no fixed release to bump to
+yet. The vulnerable `ImageMath` path is not reachable here: `ImageMath`
+is never imported or used anywhere in `app/` (grep-verified, and a
+regression test asserts it), and all Pillow decoding of untrusted bytes
+runs in the rlimited parser subprocess above. This exception expires
+**31 January 2027**, or immediately when a fixed Pillow release is
+published, whichever is sooner: then bump `requirements.txt`, relock
+`requirements.lock` with hashes, and re-run the full suite before
+deploying. Do not extend the exception silently.
+
+### Provider endpoint and data retention
+
+Student script images/text and rubric text are sent to OpenAI for OCR,
+segmentation fallback, rubric extraction and embeddings. The endpoint is
+pinned in code to `https://api.openai.com/v1`: `OPENAI_BASE_URL`, if set,
+must be exactly that value, and `OPENAI_ORG_ID`/`OPENAI_PROJECT_ID` must
+be unset, or the provider fails closed. That stops env-based redirection
+of the key and student data to another host or project; it does not
+change OpenAI-side retention. Before processing real scripts, the
+operator must confirm in the OpenAI dashboard, for the dedicated
+TheoGrader project: the data-retention setting that applies (default API
+retention vs zero-data-retention eligibility), data-residency/region,
+and that the project budget cap and alerts are set. Record what was
+confirmed and when; do not assume ZDR applies because the code sends
+nothing extra.
 
 ### Rollout checklist (do not merge/deploy one side alone)
 

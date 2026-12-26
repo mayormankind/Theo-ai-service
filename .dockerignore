@@ -7,8 +7,20 @@
 !requirements.lock
 **/__pycache__
 **/*.pyc
-.env
-.env.*
-*.key
-*.pem
+# Secret patterns at ANY depth, after the !app/** re-inclusion above:
+# root-only patterns (.env, *.key) did not exclude app/.env or
+# app/secret.key from the build context.
+**/.env
+**/.env.*
+**/*.key
+**/*.pem
+**/*.p12
+**/*.pfx
+**/*secret*
+**/*credential*
+**/credentials*
+**/id_rsa*
+**/.aws/**
+**/.ssh/**
+**/embedding_cache.json
 embedding_cache.json

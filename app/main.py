@@ -17,6 +17,15 @@ from fastapi.responses import JSONResponse
 
 load_dotenv()
 
+# Parent process must be non-dumpable before any parser/render child is
+# spawned: children share this UID, and dumpable=1 would let a
+# compromised parser ptrace this process or read /proc/self/environ
+# equivalents for the parent and recover the secrets. See
+# app/utils/parser_sandbox.py and the README residual note.
+from app.utils.parser_sandbox import ensure_parent_non_dumpable
+
+ensure_parent_non_dumpable()
+
 from app.models.request_models import SegmentRequest
 from app.utils.concurrency import run_heavy_sync
 from app.routes import grading, ocr, rubric_extraction, similarity

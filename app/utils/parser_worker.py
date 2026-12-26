@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import math
 import os
 import sys
 
@@ -22,21 +23,55 @@ MAX_PDF_OBJECTS = 20_000
 # before any text extraction expands them.
 MAX_PDF_CONTENT_STREAM_BYTES = 10 * 1024 * 1024
 MAX_SANITIZED_IMAGE_BYTES = 25 * 1024 * 1024
+# PDF page geometry budget. pdftoppm renders the CropBox (falling back
+# to MediaBox), so both boxes must be budgeted: a small MediaBox with a
+# huge CropBox must not bypass the pixel cap. 50in/side matches the
+# parent dimension cap (10000px at 200dpi); area is capped so even at
+# the minimum render dpi the raster stays within the page pixel budget.
+MAX_PAGE_DIMENSION_IN = 50.0
+MAX_PAGE_AREA_SQIN = 2500.0
+MAX_RENDER_PIXELS = 21_000_000
+# A parser needs no children at all. RLIMIT_NPROC is per real UID, so
+# this also fails fork() when the UID already runs many tasks; the
+# parser itself never forks, so a low value is safe for it and stops a
+# compromised parser from fork-bombing the instance.
+MAX_CHILD_PROCESSES = 64
+
+
+def _clamped_env_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    try:
+        return max(minimum, min(int(os.getenv(name, "")), maximum))
+    except ValueError:
+        return default
 
 
 def _apply_rlimits() -> None:
+    # Non-dumpable + no-new-privs first: same-UID children must not be
+    # able to ptrace each other/the parent or gain privileges via exec.
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl(4, 0, 0, 0, 0)    # PR_SET_DUMPABLE
+        libc.prctl(38, 1, 0, 0, 0)   # PR_SET_NO_NEW_PRIVS
+    except Exception:
+        pass
     try:
         import resource
     except ImportError:
         return
-    cpu = int(os.getenv("PARSER_CPU_SECONDS", "25"))
-    mem_mb = int(os.getenv("PARSER_MEMORY_MB", "1024"))
+    cpu = _clamped_env_int("PARSER_CPU_SECONDS", 25, 1, 180)
+    mem_mb = _clamped_env_int("PARSER_MEMORY_MB", 1024, 128, 1024)
     limits = [
         (resource.RLIMIT_CPU, (cpu, cpu + 5)),
         (resource.RLIMIT_AS, (mem_mb * 1024 * 1024, mem_mb * 1024 * 1024)),
         (resource.RLIMIT_FSIZE, (0, 0)),
         (resource.RLIMIT_NOFILE, (64, 64)),
+        (resource.RLIMIT_CORE, (0, 0)),
     ]
+    if hasattr(resource, "RLIMIT_NPROC"):
+        limits.append(
+            (resource.RLIMIT_NPROC, (MAX_CHILD_PROCESSES, MAX_CHILD_PROCESSES)))
     for which, value in limits:
         try:
             resource.setrlimit(which, value)
@@ -101,6 +136,33 @@ def op_pdf_page_count(data: bytes, args: dict) -> dict:
     return {"pages": pages}
 
 
+def _box_dimensions_in(page, key: str):
+    """(width_in, height_in) for a raw PDF box array, or None if absent.
+
+    Reads the raw /MediaBox//CropBox array instead of pypdf's
+    mediabox/cropbox properties: those silently fall back (cropbox ->
+    mediabox) when a value fails to parse, which would hide a declared
+    NaN/huge CropBox from the pixel budget while the renderer still
+    sees it. NaN comparisons are all False, so finite checks come first
+    here and again in the parent (defence in depth); a NaN box
+    previously reached the parent's dpi maths as a 500."""
+    raw = page.get(key)
+    if raw is None:
+        return None
+    values = [float(v) for v in raw.get_object()]
+    if len(values) != 4 or not all(math.isfinite(v) for v in values):
+        raise WorkerError("Could not read the PDF file.")
+    width_in = abs(values[2] - values[0]) / 72.0
+    height_in = abs(values[3] - values[1]) / 72.0
+    if not (math.isfinite(width_in) and math.isfinite(height_in)):
+        raise WorkerError("Could not read the PDF file.")
+    if width_in <= 0 or height_in <= 0:
+        raise WorkerError("Could not read the PDF file.")
+    if width_in > MAX_PAGE_DIMENSION_IN or height_in > MAX_PAGE_DIMENSION_IN:
+        raise WorkerError("PDF page size is too large.")
+    return width_in, height_in
+
+
 def op_pdf_geometry(data: bytes, args: dict) -> dict:
     reader = _pdf_reader(data)
     last_page = max(1, min(int(args.get("last_page", MAX_PDF_PAGES)),
@@ -110,10 +172,25 @@ def op_pdf_geometry(data: bytes, args: dict) -> dict:
         _check_content_streams(reader, pages)
         geometry = []
         for page in pages:
-            width_in = float(page.mediabox.width) / 72.0
-            height_in = float(page.mediabox.height) / 72.0
-            if width_in <= 0 or height_in <= 0:
+            # Budget BOTH boxes and take the larger dimension each way:
+            # the renderer uses CropBox, other tools MediaBox, and a
+            # mismatch must not smuggle an oversized raster past the cap.
+            media = _box_dimensions_in(page, "/MediaBox")
+            if media is None:
                 raise WorkerError("Could not read the PDF file.")
+            media_w, media_h = media
+            crop = _box_dimensions_in(page, "/CropBox")
+            crop_w, crop_h = crop if crop is not None else media
+            width_in = max(media_w, crop_w)
+            height_in = max(media_h, crop_h)
+            try:
+                rotation = int(page.get("/Rotate") or 0) % 360
+            except Exception:
+                rotation = 0
+            if rotation in (90, 270):
+                width_in, height_in = height_in, width_in
+            if width_in * height_in > MAX_PAGE_AREA_SQIN:
+                raise WorkerError("PDF page size is too large.")
             geometry.append([width_in, height_in])
     except WorkerError:
         raise
@@ -237,12 +314,51 @@ def op_sanitize_image(data: bytes, args: dict) -> dict:
         img.close()
 
 
+def op_png_to_jpeg(data: bytes, args: dict) -> dict:
+    """Convert a poppler-rendered PNG page to JPEG inside the sandbox.
+
+    The PNG bytes come from pdftoppm rendering an attacker PDF, so they
+    are still untrusted parser input; Pillow must not decode them in the
+    parent process holding the secrets."""
+    from PIL import Image
+
+    max_pixels = max(1, min(int(args.get("max_pixels", MAX_RENDER_PIXELS)),
+                            MAX_RENDER_PIXELS))
+    Image.MAX_IMAGE_PIXELS = max_pixels
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            if (img.format or "").lower() != "png":
+                raise WorkerError("Could not read the PDF file.")
+            width, height = img.size
+            if width <= 0 or height <= 0 or width * height > max_pixels:
+                raise WorkerError("PDF page image is too large.")
+            if getattr(img, "n_frames", 1) > 1:
+                raise WorkerError("Could not read the PDF file.")
+            img.load()
+            buf = io.BytesIO()
+            img.convert("RGB").save(buf, format="JPEG", quality=88)
+            encoded = buf.getvalue()
+            if not encoded or len(encoded) > MAX_SANITIZED_IMAGE_BYTES:
+                raise WorkerError("Could not read the PDF file.")
+            return {
+                "format": "jpeg",
+                "width": width,
+                "height": height,
+                "image_b64": base64.b64encode(encoded).decode("ascii"),
+            }
+    except WorkerError:
+        raise
+    except Exception:
+        raise WorkerError("Could not read the PDF file.") from None
+
+
 _OPS = {
     "pdf_page_count": op_pdf_page_count,
     "pdf_geometry": op_pdf_geometry,
     "pdf_text": op_pdf_text,
     "validate_image": op_validate_image,
     "sanitize_image": op_sanitize_image,
+    "png_to_jpeg": op_png_to_jpeg,
 }
 
 

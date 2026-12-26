@@ -42,7 +42,7 @@ def _max_workers() -> int:
         value = int(os.getenv("MAX_CONCURRENT_REQUESTS", "4"))
     except ValueError:
         value = 4
-    return max(2, min(value, 32)) + 4
+    return max(2, min(value, 8)) + 4
 
 
 def _get_executor() -> concurrent.futures.ThreadPoolExecutor:

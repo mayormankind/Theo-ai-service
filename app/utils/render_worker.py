@@ -11,26 +11,51 @@ import os
 import sys
 
 
+def _clamped_env_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    try:
+        return max(minimum, min(int(os.getenv(name, "")), maximum))
+    except ValueError:
+        return default
+
+
+def _apply_rlimits() -> None:
+    # Same residual mitigations as the parser worker: non-dumpable,
+    # no-new-privs, no core dumps, and RLIMIT_NPROC so a compromised
+    # renderer cannot fork-bomb (pdftoppm itself needs no children).
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl(4, 0, 0, 0, 0)    # PR_SET_DUMPABLE
+        libc.prctl(38, 1, 0, 0, 0)   # PR_SET_NO_NEW_PRIVS
+    except Exception:
+        pass
+    try:
+        import resource
+    except ImportError:
+        return
+    cpu = _clamped_env_int("RENDER_CPU_SECONDS", 65, 1, 300)
+    mem_mb = _clamped_env_int("RENDER_MEMORY_MB", 1024, 128, 1024)
+    limits = [
+        (resource.RLIMIT_CPU, (cpu, cpu + 5)),
+        (resource.RLIMIT_AS, (mem_mb * 1024 * 1024,) * 2),
+        (resource.RLIMIT_FSIZE, (0, 0)),
+        (resource.RLIMIT_NOFILE, (64, 64)),
+        (resource.RLIMIT_CORE, (0, 0)),
+    ]
+    if hasattr(resource, "RLIMIT_NPROC"):
+        limits.append((resource.RLIMIT_NPROC, (64, 64)))
+    for which, value in limits:
+        try:
+            resource.setrlimit(which, value)
+        except (ValueError, OSError):
+            pass
+
+
 def main() -> int:
     dpi = max(36, min(int(sys.argv[1]), 600))
     page = max(1, min(int(sys.argv[2]), 1000))
-    try:
-        import resource
-
-        cpu = int(os.getenv("RENDER_CPU_SECONDS", "65"))
-        mem_mb = int(os.getenv("RENDER_MEMORY_MB", "1024"))
-        for which, value in [
-            (resource.RLIMIT_CPU, (cpu, cpu + 5)),
-            (resource.RLIMIT_AS, (mem_mb * 1024 * 1024,) * 2),
-            (resource.RLIMIT_FSIZE, (0, 0)),
-            (resource.RLIMIT_NOFILE, (64, 64)),
-        ]:
-            try:
-                resource.setrlimit(which, value)
-            except (ValueError, OSError):
-                pass
-    except ImportError:
-        pass
+    _apply_rlimits()
     os.execvp("pdftoppm", [
         "pdftoppm", "-png", "-r", str(dpi),
         "-f", str(page), "-l", str(page), "-singlefile", "-",

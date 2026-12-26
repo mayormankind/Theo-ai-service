@@ -10,8 +10,10 @@ Fail-closed rules
   (see :func:`secret_strength_ok`) and every request must present it
   (constant-time comparison, exactly one header).
 * If it is missing/weak the service refuses all non-health traffic, except
-  when ``ENVIRONMENT`` is explicitly ``development``/``test``/``local`` and
-  the process is not running on Render. Production therefore fails closed.
+  when ``ENVIRONMENT`` is explicitly ``development``/``test``/``local``,
+  ``ALLOW_DEV_AUTH_BYPASS=1`` is also set, and the process is not running
+  in a container or on a hosting platform. Production (and the shipped
+  docker-compose, which sets ``ENVIRONMENT=production``) fails closed.
 * Proxy headers are ignored unless BOTH ``TRUST_PROXY_HEADERS`` (number of
   trusted appending hops) and ``TRUSTED_PROXY_CIDRS`` (the direct peers
   allowed to speak for clients) are configured. An empty CIDR list never
@@ -30,6 +32,7 @@ import math
 import os
 import re
 import time
+from urllib.parse import urlparse
 from collections import OrderedDict, deque
 
 logger = logging.getLogger("theograder.ai_service")
@@ -77,13 +80,15 @@ def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
 
 
 def max_request_bytes() -> int:
+    # Hard ceiling near the default: the body is buffered whole, per
+    # concurrent request, so an env typo must not multiply peak memory.
     return _env_int("MAX_REQUEST_BYTES", DEFAULT_MAX_REQUEST_BYTES,
-                    1, 64 * 1024 * 1024)
+                    1, 24 * 1024 * 1024)
 
 
 def max_file_bytes() -> int:
     return _env_int("MAX_FILE_BYTES", DEFAULT_MAX_FILE_BYTES,
-                    1, 64 * 1024 * 1024)
+                    1, 20 * 1024 * 1024)
 
 
 def is_production() -> bool:
@@ -94,11 +99,33 @@ def is_production() -> bool:
     return bool(os.getenv("RENDER") or os.getenv("RENDER_SERVICE_ID"))
 
 
-def _dev_bypass_allowed() -> bool:
-    if is_production():
+def _in_container_or_platform() -> bool:
+    if os.getenv("RENDER") or os.getenv("RENDER_SERVICE_ID"):
+        return True
+    if os.getenv("KUBERNETES_SERVICE_HOST"):
+        return True
+    return os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv")
+
+
+def _is_local_dev_environment() -> bool:
+    """Explicit local development only: a dev ENVIRONMENT value, and not
+    a container/platform deployment (where ENVIRONMENT=development in a
+    compose file or dashboard must never weaken auth)."""
+    if is_production() or _in_container_or_platform():
         return False
     env = (os.getenv("ENVIRONMENT") or os.getenv("APP_ENV") or "").strip().lower()
     return env in {"development", "dev", "test", "local"}
+
+
+def _dev_bypass_allowed() -> bool:
+    # Two explicit opt-ins, local only. ENVIRONMENT alone (the old rule)
+    # meant any deployment that inherited a development value, including
+    # the shipped docker-compose, silently dropped authentication when
+    # the secret was missing.
+    if not _is_local_dev_environment():
+        return False
+    return (os.getenv("ALLOW_DEV_AUTH_BYPASS") or "").strip().lower() in {
+        "1", "true", "yes"}
 
 
 _PLACEHOLDER_MARKERS = (
@@ -179,22 +206,43 @@ def secret_matches(presented: str | None) -> bool:
 
 
 def docs_enabled() -> bool:
-    if is_production():
+    if not _is_local_dev_environment():
         return False
     return (os.getenv("ENABLE_API_DOCS") or "").strip().lower() in {"1", "true", "yes"}
 
 
 def allowed_frontend_origin() -> str | None:
-    """Exact origin only. Wildcards, paths and non-HTTPS (outside local dev)
-    are rejected; no origin configured means no CORS at all, which is the
-    correct posture for a server-to-server service."""
+    """Exact origin only. Wildcards, paths, userinfo and non-HTTPS
+    (outside local dev) are rejected; no origin configured means no CORS
+    at all, which is the correct posture for a server-to-server service.
+
+    Parsed, never prefix-matched: ``http://localhost.evil.example`` and
+    ``http://localhost@evil.example`` both start with the old
+    ``http://localhost`` prefix and must not be treated as local."""
     origin = (os.getenv("FRONTEND_ORIGIN") or "").strip().rstrip("/")
-    if not origin or "*" in origin:
+    if not origin or "*" in origin or any(
+            ch.isspace() or ord(ch) < 32 for ch in origin) or "\\" in origin:
         return None
-    if origin.startswith("https://") and "/" not in origin[len("https://"):]:
-        return origin
-    if _dev_bypass_allowed() and origin.startswith("http://localhost"):
-        return origin
+    try:
+        parsed = urlparse(origin)
+        port = parsed.port  # raises on an invalid/out-of-range port
+    except ValueError:
+        return None
+    if (parsed.username or parsed.password or parsed.query
+            or parsed.fragment or parsed.path not in ("", "/")
+            or not parsed.hostname):
+        return None
+    host = parsed.hostname.lower()
+    if "_" in host:
+        return None
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    if parsed.scheme == "https":
+        return f"https://{netloc}"
+    if (parsed.scheme == "http" and _is_local_dev_environment()
+            and host in {"localhost", "127.0.0.1", "::1"}):
+        return f"http://{netloc}"
     return None
 
 
@@ -237,7 +285,7 @@ class _RateLimiter:
 
     @staticmethod
     def _max_buckets() -> int:
-        return _env_int("RATE_LIMIT_MAX_BUCKETS", 10000, 100, 1000000)
+        return _env_int("RATE_LIMIT_MAX_BUCKETS", 10000, 100, 50000)
 
     def _prune(self, buckets: "OrderedDict[str, deque]", now: float) -> None:
         cutoff = now - self.WINDOW
@@ -345,7 +393,7 @@ _background_tasks: set = set()
 
 def _get_semaphore() -> asyncio.Semaphore:
     global _semaphore, _semaphore_limit
-    limit = _env_int("MAX_CONCURRENT_REQUESTS", DEFAULT_MAX_CONCURRENT, 1, 64)
+    limit = _env_int("MAX_CONCURRENT_REQUESTS", DEFAULT_MAX_CONCURRENT, 1, 8)
     if _semaphore is None or _semaphore_limit != limit:
         _semaphore = asyncio.Semaphore(limit)
         _semaphore_limit = limit
@@ -660,7 +708,7 @@ class SecurityMiddleware:
         # small reserve to serialise the response.
         reserve = min(5.0, timeout * 0.1)
         budget = ProviderBudget(
-            max_calls=_env_int("PROVIDER_MAX_CALLS_PER_REQUEST", 80, 1, 1000),
+            max_calls=_env_int("PROVIDER_MAX_CALLS_PER_REQUEST", 100, 1, 200),
             deadline_at=overall_deadline - reserve,
         )
         registry, registry_token = install_registry()

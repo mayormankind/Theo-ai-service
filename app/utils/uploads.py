@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import math
 
 from fastapi import HTTPException, UploadFile
 
@@ -99,10 +100,20 @@ def pdf_geometry(data: bytes, last_page: int) -> list:
     try:
         result = run_parser("pdf_geometry", data, {"last_page": last_page})
         geometry = []
+        if not isinstance(result["geometry"], list) \
+                or len(result["geometry"]) > MAX_PDF_PAGES:
+            raise InvalidUpload("Could not read the PDF file.")
         for pair in result["geometry"]:
             width_in, height_in = float(pair[0]), float(pair[1])
-            if width_in <= 0 or height_in <= 0:
+            # NaN fails every <= comparison and previously reached the
+            # dpi maths as a 500; reject non-finite/absurd geometry here
+            # as well as in the sandbox worker.
+            if not (math.isfinite(width_in) and math.isfinite(height_in)):
                 raise InvalidUpload("Could not read the PDF file.")
+            if width_in <= 0 or height_in <= 0 \
+                    or width_in > 50 or height_in > 50 \
+                    or width_in * height_in > 2500:
+                raise InvalidUpload("PDF page size is too large.")
             geometry.append((width_in, height_in))
         return geometry
     except ParserError as exc:

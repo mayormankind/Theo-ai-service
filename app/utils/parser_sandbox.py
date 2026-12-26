@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import select
+import signal
 import subprocess
 import sys
 import time
@@ -24,6 +25,41 @@ logger = logging.getLogger("theograder.ai_service")
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _MAX_PARSER_OUTPUT = 40 * 1024 * 1024
+# Per-operation output caps: most replies are tiny, and a 40MB allowance
+# for every parser call multiplies peak memory under concurrency. Only
+# image re-encode replies (base64) need the large cap.
+_OP_OUTPUT_CAPS = {
+    "pdf_page_count": 64 * 1024,
+    "pdf_geometry": 64 * 1024,
+    "pdf_text": 4 * 1024 * 1024,
+    "validate_image": 64 * 1024,
+    "sanitize_image": _MAX_PARSER_OUTPUT,
+    "png_to_jpeg": 36 * 1024 * 1024,
+}
+
+
+def ensure_parent_non_dumpable() -> bool:
+    """Mark this (parent) process non-dumpable via prctl(PR_SET_DUMPABLE, 0).
+
+    Parser/render children run as the same UID (see README residual), so
+    without this a compromised parser could ptrace the parent or read
+    /proc/<parent>/mem and /proc/<parent>/environ and recover the shared
+    secret and provider key. Non-dumpable makes the kernel refuse that
+    for same-UID processes. It does not stop same-UID signalling or
+    network access; true isolation needs a separate UID/container.
+    Returns True when dumpable is now 0 (or the platform has no prctl
+    and there is nothing to set)."""
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        PR_SET_DUMPABLE = 4
+        PR_GET_DUMPABLE = 3
+        if libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
+            return False
+        return libc.prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) == 0
+    except Exception:
+        return False
 
 
 class ParserError(ValueError):
@@ -51,16 +87,58 @@ def _child_env(extra: dict | None = None) -> dict:
     return env
 
 
+def _terminate_and_reap(proc) -> None:
+    """Kill the child's whole process group and reap it.
+
+    Killing without wait() leaves a zombie per timed-out/oversized
+    parse; killing only the direct child leaves grandchildren (a
+    compromised parser that forked before RLIMIT_NPROC, or a renderer
+    helper) running outside every cap. The child is started in its own
+    session, so its process group is exactly its tree."""
+    try:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+    for stream in (proc.stdin, proc.stdout):
+        try:
+            if stream is not None:
+                stream.close()
+        except Exception:
+            pass
+
+
 def run_capped(argv: list, payload: bytes, *, timeout: float,
                max_output: int, env: dict) -> bytes:
     """Run a subprocess feeding ``payload`` on stdin, capturing stdout
-    with a hard byte cap and deadline. Kills the child on either."""
+    with a hard byte cap and deadline. Kills (and reaps) the whole
+    process group on either; no zombie is left on any path."""
+    ensure_parent_non_dumpable()
     proc = subprocess.Popen(
         argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL, env=env, cwd=str(_REPO_ROOT),
+        start_new_session=True,
     )
     deadline = time.monotonic() + max(0.1, timeout)
     out = bytearray()
+    feeder = None
     try:
         # Payloads are bounded by the upload cap (<=64MB); write from a
         # helper thread so a child filling stdout cannot deadlock us.
@@ -70,7 +148,7 @@ def run_capped(argv: list, payload: bytes, *, timeout: float,
             try:
                 proc.stdin.write(payload)
                 proc.stdin.close()
-            except (BrokenPipeError, OSError):
+            except (BrokenPipeError, OSError, ValueError):
                 pass
 
         feeder = threading.Thread(target=feed, daemon=True)
@@ -79,7 +157,6 @@ def run_capped(argv: list, payload: bytes, *, timeout: float,
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                proc.kill()
                 raise ParserError("Could not read the file.")
             ready, _, _ = select.select([fd], [], [], min(remaining, 1.0))
             if ready:
@@ -88,19 +165,28 @@ def run_capped(argv: list, payload: bytes, *, timeout: float,
                     break
                 out.extend(chunk)
                 if len(out) > max_output:
-                    proc.kill()
                     raise ParserError("Could not read the file.")
             elif proc.poll() is not None:
                 break
-        proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+        try:
+            proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            raise ParserError("Could not read the file.") from None
     except ParserError:
+        _terminate_and_reap(proc)
         raise
     except Exception:
-        try:
-            proc.kill()
-        except Exception:
-            pass
+        _terminate_and_reap(proc)
         raise ParserError("Could not read the file.") from None
+    finally:
+        if feeder is not None:
+            feeder.join(timeout=1)
+        for stream in (proc.stdin, proc.stdout):
+            try:
+                if stream is not None and not stream.closed:
+                    stream.close()
+            except Exception:
+                pass
     if proc.returncode != 0:
         raise ParserError("Could not read the file.")
     return bytes(out)
@@ -144,12 +230,16 @@ def run_parser(operation: str, data: bytes, args: dict | None = None,
     header = json.dumps({"op": operation, "args": args or {}}).encode()
     env = _child_env({
         "PARSER_CPU_SECONDS": str(int(timeout) + 5),
-        "PARSER_MEMORY_MB": str(_env_int("PARSER_MEMORY_MB", 1024, 256, 4096)),
+        # Hard ceiling 1024MB regardless of env: four concurrent parsers
+        # at a larger cap would exceed a small instance's memory.
+        "PARSER_MEMORY_MB": str(_env_int("PARSER_MEMORY_MB", 1024, 256, 1024)),
     })
     raw = run_capped(
         [sys.executable, "-m", "app.utils.parser_worker"],
         header + b"\n" + data,
-        timeout=timeout, max_output=_MAX_PARSER_OUTPUT, env=env,
+        timeout=timeout,
+        max_output=_OP_OUTPUT_CAPS.get(operation, _MAX_PARSER_OUTPUT),
+        env=env,
     )
     try:
         reply = json.loads(raw.decode("utf-8"))

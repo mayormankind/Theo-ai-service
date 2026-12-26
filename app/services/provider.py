@@ -9,6 +9,7 @@ can echo request content, never reach clients or logs.
 from __future__ import annotations
 
 import logging
+import math
 import os
 
 logger = logging.getLogger("theograder.ai_service")
@@ -21,6 +22,30 @@ class ProviderUnavailable(RuntimeError):
 _client = None
 
 
+# The only provider endpoint this service may talk to. The OpenAI SDK
+# reads OPENAI_BASE_URL (and OPENAI_ORG_ID / OPENAI_PROJECT_ID) from the
+# environment when arguments are omitted, so a stray or hostile env value
+# could silently redirect the API key plus student scripts/rubrics to
+# another host or project (with different data-retention terms). The
+# base URL is therefore pinned explicitly and any env override that is
+# not exactly the allowlisted value fails closed.
+ALLOWED_OPENAI_BASE_URL = "https://api.openai.com/v1"
+_REJECTED_PROVIDER_ENV = (
+    "OPENAI_ORG_ID", "OPENAI_PROJECT_ID", "OPENAI_ADMIN_KEY",
+    "OPENAI_WEBHOOK_SECRET",
+)
+
+
+def _validated_base_url() -> str:
+    raw = (os.getenv("OPENAI_BASE_URL") or "").strip().rstrip("/")
+    if raw and raw != ALLOWED_OPENAI_BASE_URL:
+        raise ProviderUnavailable("AI provider is not configured")
+    for name in _REJECTED_PROVIDER_ENV:
+        if (os.getenv(name) or "").strip():
+            raise ProviderUnavailable("AI provider is not configured")
+    return ALLOWED_OPENAI_BASE_URL
+
+
 def get_openai_client():
     global _client
     if _client is not None:
@@ -28,12 +53,16 @@ def get_openai_client():
     api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
     if not api_key:
         raise ProviderUnavailable("AI provider is not configured")
+    base_url = _validated_base_url()
     try:
         from openai import OpenAI
 
         timeout = float(os.getenv("OPENAI_TIMEOUT_SECONDS", "60"))
+        if not math.isfinite(timeout):
+            timeout = 60.0
         timeout = max(5.0, min(timeout, 300.0))
-        _client = OpenAI(api_key=api_key, timeout=timeout, max_retries=0)
+        _client = OpenAI(api_key=api_key, base_url=base_url,
+                         timeout=timeout, max_retries=0)
     except ProviderUnavailable:
         raise
     except Exception as exc:  # never log the key or provider payload
@@ -76,9 +105,16 @@ import time as _time
 from collections import deque
 from contextlib import contextmanager
 
-# Defaults sized for the legitimate worst case (30-page OCR + segmentation
-# + embeddings) with headroom, far below unbounded.
-DEFAULT_MAX_COST_UNITS_PER_REQUEST = 400_000
+# Defaults sized for the legitimate worst case, with headroom, far below
+# unbounded. Legitimate maximum: 30-page OCR with retries (40 calls x
+# ~6096 units = 243,840) + segmentation fallback (200k chars/4 + 8192 =
+# 58,192) + embeddings for a maximum rubric (50 answers truncated to
+# 6000 chars = 75,000; rubric JSON capped at 500k chars = 125,000) is
+# ~502k units and 40 + 1 + 50 = 91 calls (one combined answer+points
+# embedding batch per question). The old 80-call / 400k defaults rejected
+# that legitimate request part-way through grading.
+DEFAULT_MAX_CALLS_PER_REQUEST = 100
+DEFAULT_MAX_COST_UNITS_PER_REQUEST = 600_000
 DEFAULT_GLOBAL_COST_UNITS_PER_HOUR = 4_000_000
 DEFAULT_GLOBAL_CALLS_PER_HOUR = 4_000
 _GLOBAL_WINDOW_SECONDS = 3600.0
@@ -130,9 +166,9 @@ class _GlobalProviderCap:
         now = _time.monotonic()
         max_cost = _env_int("PROVIDER_GLOBAL_COST_UNITS_PER_HOUR",
                             DEFAULT_GLOBAL_COST_UNITS_PER_HOUR,
-                            1_000, 1_000_000_000)
+                            1_000, 20_000_000)
         max_calls = _env_int("PROVIDER_GLOBAL_CALLS_PER_HOUR",
-                             DEFAULT_GLOBAL_CALLS_PER_HOUR, 1, 10_000_000)
+                             DEFAULT_GLOBAL_CALLS_PER_HOUR, 1, 20_000)
         with self._lock:
             self._prune(now)
             if (self._cost + cost_units > max_cost
@@ -166,7 +202,7 @@ class ProviderBudget:
     that cannot be killed: after it, no new provider call or render may
     start under this budget."""
 
-    def __init__(self, max_calls: int = 80, deadline_seconds: float = 175.0,
+    def __init__(self, max_calls: int = DEFAULT_MAX_CALLS_PER_REQUEST, deadline_seconds: float = 175.0,
                  max_cost_units: int | None = None,
                  deadline_at: float | None = None):
         self.max_calls = max(1, int(max_calls))
@@ -178,7 +214,7 @@ class ProviderBudget:
         if max_cost_units is None:
             max_cost_units = _env_int(
                 "PROVIDER_MAX_COST_UNITS_PER_REQUEST",
-                DEFAULT_MAX_COST_UNITS_PER_REQUEST, 1_000, 100_000_000)
+                DEFAULT_MAX_COST_UNITS_PER_REQUEST, 1_000, 2_000_000)
         self.max_cost_units = max(1, int(max_cost_units))
         self._used = 0
         self._cost_used = 0
@@ -254,7 +290,7 @@ def budget_scope(budget: ProviderBudget):
         _current_budget.reset(token)
 
 
-def ensure_budget(max_calls: int = 80, deadline_seconds: float = 175.0):
+def ensure_budget(max_calls: int = DEFAULT_MAX_CALLS_PER_REQUEST, deadline_seconds: float = 175.0):
     """Return (budget, created). Pipelines called outside the middleware
     (tests, scripts) still get a bounded budget instead of none."""
     existing = current_budget()

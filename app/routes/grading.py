@@ -328,8 +328,12 @@ async def grade_endpoint(
         # If the embedding provider fails, abort the whole request with 503
         # rather than letting a zero-vector silently score the student 0.
         try:
-            student_emb = (await run_heavy_sync(get_embeddings, [clean_student_answer]))[0]
-            rubric_embs = await run_heavy_sync(get_embeddings, rubric_texts)
+            # One combined batch per question (answer + points): halves
+            # provider calls for a maximum 50-question rubric, which the
+            # per-request call budget is sized for.
+            combined = await run_heavy_sync(
+                get_embeddings, [clean_student_answer, *rubric_texts])
+            student_emb, rubric_embs = combined[0], combined[1:]
         except EmbeddingError:
             raise HTTPException(
                 status_code=503,

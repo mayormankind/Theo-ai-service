@@ -1,8 +1,10 @@
 # src/ai-service/app/services/segmentation_service.py
+import bisect
 import logging
 import re
 import json
 import statistics
+import time
 from typing import List, Optional, Tuple
 
 from app.models.request_models import sanitise_labels
@@ -21,6 +23,35 @@ logger = logging.getLogger("theograder.ai_service")
 # SAME script produce the SAME segmentation. Combined with temperature=0 this
 # removes the run-to-run drift that previously made batches non-deterministic.
 _LLM_SEED = 42
+
+# Adversarial-input bounds. OCR text is capped at 200k chars by callers,
+# but 200k chars can still contain ~18k repeated markers; every scan below
+# is linear/log-linear in the text and additionally capped and
+# deadline-checked so repeated-marker input cannot turn into quadratic
+# CPU in a worker thread (which would hold a concurrency slot).
+_MAX_MARKERS = 10_000
+_MAX_MIDLINE_MATCHES = 10_000
+_MAX_WARNINGS = 100
+_HEADER_SCAN_CHARS = 32_768
+_SEGMENTATION_DEADLINE_SECONDS = 10.0
+
+
+def _check_segmentation_deadline(started: float) -> None:
+    """Raise SegmentationError (retryable 503, never a fabricated zero)
+    when segmentation exceeds its own deadline or the ambient request
+    budget has expired/been cancelled."""
+    if time.monotonic() - started > _SEGMENTATION_DEADLINE_SECONDS:
+        raise SegmentationError("Segmentation deadline exceeded")
+    try:
+        from app.services.provider import ProviderUnavailable, current_budget
+
+        budget = current_budget()
+        if budget is not None:
+            budget.check_deadline()
+    except SegmentationError:
+        raise
+    except Exception:
+        raise SegmentationError("Segmentation deadline exceeded") from None
 
 
 class SegmentationError(RuntimeError):
@@ -122,6 +153,12 @@ def _strip_exam_header(raw_text: str) -> str:
     """
     if not raw_text:
         return raw_text
+    # The exam header lives at the start of the script. Scanning the whole
+    # 200k text for a header marker is wasted (and, with near-marker
+    # adversarial text, expensive) work; only the head is searched. A
+    # first marker beyond the head is left in place for the main
+    # line-leading scan, which is linear.
+    head = raw_text[:_HEADER_SCAN_CHARS]
 
     # Pass 1: find first line that starts with a question-like marker.
     # We match: QUESTION, Question, Q<n>, Answer <n>, or bare numbers like
@@ -139,7 +176,7 @@ def _strip_exam_header(raw_text: str) -> str:
         r'|(?m:\d{1,2}[a-z]\s*$)'
         r'|(?:questions?|q)\s*[.:\-]{3,}'
         r')',
-        raw_text,
+        head,
         re.IGNORECASE,
     )
     if marker:
@@ -152,7 +189,7 @@ def _strip_exam_header(raw_text: str) -> str:
     # a strong student-answer marker appears after it.
     m = re.search(
         r'For Examiner\'s use only(.*?)(?:\n\s*\n|\n(?=\s*(?:QUESTION|Q\s*\d|ANSWER))|\Z)',
-        raw_text,
+        head,
         re.IGNORECASE | re.DOTALL,
     )
     if m:
@@ -161,13 +198,23 @@ def _strip_exam_header(raw_text: str) -> str:
     # Pass 3: try "NUMBERS OF THE ANSWERS" through attempted list
     m = re.search(
         r'NUMBERS OF THE ANSWERS[^\n]*\n(?:[^\n]*\n)?\s*[0-9]+(?:\s+[0-9]+)*\s*(?:\n|$)',
-        raw_text,
+        head,
         re.IGNORECASE,
     )
     if m:
         return raw_text[m.end():]
 
     return raw_text
+
+
+_BOILERPLATE_RES_CACHE: list = []
+
+
+def _compiled_boilerplate_res(patterns):
+    if not _BOILERPLATE_RES_CACHE:
+        _BOILERPLATE_RES_CACHE.extend(
+            re.compile(pattern, re.IGNORECASE) for pattern in patterns)
+    return _BOILERPLATE_RES_CACHE
 
 
 def _scrub_boilerplate_lines(raw_text: str) -> str:
@@ -214,19 +261,21 @@ def _scrub_boilerplate_lines(raw_text: str) -> str:
         r'^\s*\[page\s+\d+\]\s*$',
     ]
 
+    compiled = _compiled_boilerplate_res(boilerplate_line_patterns)
     lines = raw_text.splitlines(keepends=True)
     cleaned = []
-    for line in lines:
+    started = time.monotonic()
+    for idx, line in enumerate(lines):
+        if idx and idx % 4096 == 0:
+            _check_segmentation_deadline(started)
         stripped = line.strip()
-        if not stripped:
+        # Boilerplate/header lines are short. Running thirty regexes over
+        # a single 200k-char line is pure adversarial cost; a line that
+        # long is answer text, never a header line.
+        if not stripped or len(stripped) > 1000:
             cleaned.append(line)
             continue
-        is_boilerplate = False
-        for pattern in boilerplate_line_patterns:
-            if re.match(pattern, stripped, re.IGNORECASE):
-                is_boilerplate = True
-                break
-        if not is_boilerplate:
+        if not any(pattern.match(stripped) for pattern in compiled):
             cleaned.append(line)
 
     return ''.join(cleaned)
@@ -242,7 +291,9 @@ def _strip_segment_boilerplate(text: str) -> str:
     if not text:
         return text
 
-    lower = text.lower()
+    # Only the first 200 chars are ever inspected; lowercasing a whole
+    # (possibly 200k) segment per fragment is wasted copying.
+    lower = text[:400].lower()
 
     # Find boilerplate phrases near the start of the segment and cut them out.
     # We look for phrases within the first 200 chars and cut from the start
@@ -323,15 +374,17 @@ def _parse_attempted_list(chunk: str) -> Optional[List[str]]:
     if not chunk:
         return None
     tokens = _ATTEMPTED_SEPARATOR_RE.sub(" ", chunk).split()
-    if not tokens:
+    if not tokens or len(tokens) > 200:
         return None
     labels: List[str] = []
+    seen_labels = set()
     for token in tokens:
         m = _ATTEMPTED_TOKEN_RE.match(token)
         if not m or int(m.group(1)) == 0 or int(m.group(1)) > 30:
             return None
         label = str(int(m.group(1))) + (m.group(2).lower() if m.group(2) else "")
-        if label not in labels:
+        if label not in seen_labels:
+            seen_labels.add(label)
             labels.append(label)
     return labels
 
@@ -346,7 +399,8 @@ def _attempted_block_span(raw_text: str):
     lines after it are considered, so answer text is never read as the list.
     """
     text = _normalise_circled_digits(raw_text or "")
-    heading = _ATTEMPTED_HEADING_RE.search(text)
+    # Header block only: do not scan a whole script for the heading.
+    heading = _ATTEMPTED_HEADING_RE.search(text[:_HEADER_SCAN_CHARS])
     if not heading:
         return [], None, None
 
@@ -469,10 +523,17 @@ def _detect_markers(raw_text: str):
     markers = []
     offset = 0
     line_starts = set()
-    for line in raw_text.splitlines(keepends=True):
+    started = time.monotonic()
+    for idx, line in enumerate(raw_text.splitlines(keepends=True)):
+        if idx and idx % 4096 == 0:
+            _check_segmentation_deadline(started)
         line_starts.add(offset)
         hit = _match_leading_marker_detailed(line)
         if hit:
+            if len(markers) >= _MAX_MARKERS:
+                # Truncating the scan would silently turn the remaining
+                # headings into answer text. Fail retryable instead.
+                raise SegmentationError("Too many answer markers")
             label, consumed, kind = hit
             markers.append((offset, offset + consumed, label, kind))
         offset += len(line)
@@ -502,7 +563,7 @@ def _normalise_markdown_headings(text: str) -> str:
     """OCR sometimes emits markdown around headings (**QUESTION 1**, ## Q2).
     Strip only heading decoration so line-leading detection can see them."""
     text = re.sub(r'(?m)^[ \t]*(?:#{1,6}[ \t]+|>[ \t]+)', '', text)
-    text = re.sub(r'(?m)^[ \t]*(?:\*\*|__)(?=[^\n]*(?:question|q\s*\d|\d{1,2}[a-zA-Z]?\s*[.)]))', '', text, flags=re.IGNORECASE)
+    text = re.sub(r'(?m)^[ \t]*(?:\*\*|__)(?=[^\n]{0,160}?(?:question|q\s*\d|\d{1,2}[a-zA-Z]?\s*[.)]))', '', text, flags=re.IGNORECASE)
     text = re.sub(r'(?m)(\*\*|__)[ \t]*$', '', text)
     return text
 
@@ -513,12 +574,25 @@ def _embedded_markers(raw_text: str, line_starts: set):
     a bracketed label. Cross-references ("as Question 2 shows") lack these
     and stay prose. Acceptance still requires a rubric/attempted match."""
     found = []
+    # Line-start offsets once, bisected per match. rfind("\n", 0, start)
+    # per match is quadratic on one huge line of repeated markers.
+    starts = sorted(line_starts) if line_starts else [0]
+    if not line_starts:
+        pos = raw_text.find("\n")
+        while pos != -1:
+            starts.append(pos + 1)
+            pos = raw_text.find("\n", pos + 1)
+    started = time.monotonic()
+    scanned = 0
     for pattern, kind in ((_EMBEDDED_STRONG_RE, "embedded-strong"),
                           (_EMBEDDED_BRACKET_RE, "embedded-bare"),
                           (_EMBEDDED_SUBPART_RE, "embedded-bare")):
         for m in pattern.finditer(raw_text):
+            scanned += 1
+            if scanned % 4096 == 0:
+                _check_segmentation_deadline(started)
             start = m.start()
-            line_start = raw_text.rfind("\n", 0, start) + 1
+            line_start = starts[bisect.bisect_right(starts, start) - 1]
             if start - line_start <= 3 and line_start in line_starts:
                 continue  # line-leading, already detected
             before = raw_text[max(0, start - 3):start]
@@ -535,6 +609,8 @@ def _embedded_markers(raw_text: str, line_starts: set):
                 if kind == "embedded-bare" and pattern is _EMBEDDED_SUBPART_RE and not sentence_boundary:
                     continue
                 label = _norm(m.group("num"), m.groupdict().get("letter"))
+            if len(found) >= _MAX_MARKERS:
+                raise SegmentationError("Too many answer markers")
             found.append((start, m.end(), label, kind))
     return found
 
@@ -658,17 +734,50 @@ def _merged_answer_warnings(
     if not spans:
         return []
 
+    # Bisect span starts: a linear containing() scan per marker is
+    # quadratic when many fragments were accepted and many markers were
+    # rejected (the repeated-marker adversarial shape).
+    span_starts = [span[0] for span in spans]
+
     def containing(pos: int) -> Optional[str]:
-        for start, end, label in spans:
+        idx = bisect.bisect_right(span_starts, pos) - 1
+        # Spans can share a start only via duplicate fragments; walk back
+        # at most a few entries to the span that actually contains pos.
+        walked = 0
+        while idx >= 0 and walked < 8:
+            walked += 1
+            start, end, label = spans[idx]
             if start < pos < end:
                 return label
+            if end <= pos and start < pos:
+                # Later spans start after this one ends (document order);
+                # no earlier span can contain pos either once starts are
+                # strictly increasing, but duplicate-start fragments make
+                # a short walk-back necessary. Bound it.
+                if idx == 0 or spans[idx - 1][0] < start:
+                    return None
+            idx -= 1
         return None
+
+    # O(1) label-found: precompute nonempty labels and their parents
+    # instead of rescanning every segment per marker.
+    _nonempty = {k for k, v in segments.items() if v and v.strip()}
+    _nonempty_parents = {_parent(k) for k in _nonempty}
+
+    def label_found(label: str) -> bool:
+        return label in _nonempty or _parent(label) in _nonempty_parents
 
     attempted_parents = {_parent(lbl) for lbl in attempted}
     accepted_starts = {line_start for line_start, _, _ in accepted}
     warnings: List[dict] = []
+    _flagged = set()
+    started = time.monotonic()
 
     def flag(question_label: str, into: str):
+        key = (question_label, into)
+        if key in _flagged or len(warnings) >= _MAX_WARNINGS:
+            return
+        _flagged.add(key)
         warnings.append(_warning(
             "possible_merged_answer",
             question_label,
@@ -684,14 +793,17 @@ def _merged_answer_warnings(
         return _map_to_expected(label, expected_index)
 
     # 1. Rejected line-start markers inside another segment.
-    lines = raw_text.splitlines()
-    line_offsets = []
+    # Offset -> line dict: list.index() per marker was the quadratic term.
+    line_by_offset = {}
     offset = 0
     for line in raw_text.splitlines(keepends=True):
-        line_offsets.append(offset)
+        line_by_offset[offset] = line
         offset += len(line)
 
-    for line_start, answer_start, label, kind in markers:
+    for marker_idx, (line_start, answer_start, label, kind) in enumerate(
+            markers[:_MAX_MARKERS]):
+        if marker_idx and marker_idx % 4096 == 0:
+            _check_segmentation_deadline(started)
         if kind in ("unlabeled", "roman") or line_start in accepted_starts:
             continue
         into = containing(line_start)
@@ -700,13 +812,14 @@ def _merged_answer_warnings(
         mapped = mapped_label(label)
         if mapped is None or _parent(mapped) == _parent(into):
             continue
-        missing_own = not _label_found(mapped, segments)
+        missing_own = not label_found(mapped)
         # Heading-like: nothing after the marker, or punctuation then text
         # ("Question 1", "Question 1: ..."). "Question 1 was hard" is prose.
-        line_idx = line_offsets.index(line_start) if line_start in line_offsets else None
-        rest = ""
-        if line_idx is not None and line_idx < len(lines):
-            rest = lines[line_idx][answer_start - line_start:].strip()
+        line = line_by_offset.get(line_start)
+        if line is not None:
+            rest = line[answer_start - line_start:].strip()
+        else:  # embedded marker: judge by the following chars only
+            rest = raw_text[answer_start:answer_start + 200].strip()
         heading_like = not rest or rest[0] in ":.-)]"
         is_subpart = bool(re.search(r'\d[a-z]$', label))
         if missing_own:
@@ -718,11 +831,17 @@ def _merged_answer_warnings(
 
     # 2. Mid-line markers (never split on these; flag only).
     offset = 0
+    midline_scanned = 0
     for line in raw_text.splitlines(keepends=True):
         stripped = line.lstrip()
         leading_ws = len(line) - len(stripped)
         for pattern, kind in ((_MIDLINE_STRONG_RE, "strong"), (_MIDLINE_BARE_RE, "bare")):
             for m in pattern.finditer(line):
+                midline_scanned += 1
+                if midline_scanned > _MAX_MIDLINE_MATCHES:
+                    return _dedupe_warnings(warnings)
+                if midline_scanned % 4096 == 0:
+                    _check_segmentation_deadline(started)
                 if m.start() <= leading_ws:
                     continue  # line-start marker, handled above
                 label = _norm(m.group(1), m.group(2) if kind == "strong" else None)
@@ -732,7 +851,7 @@ def _merged_answer_warnings(
                 mapped = mapped_label(label)
                 if mapped is None or _parent(mapped) == _parent(into):
                     continue
-                if _label_found(mapped, segments):
+                if label_found(mapped):
                     continue  # own answer exists: a cross-reference/list
                 if attempted and _parent(mapped) not in attempted_parents:
                     continue  # not attempted: reference, not a merge
@@ -903,6 +1022,7 @@ def segment_answers_with_warnings(
     (segment_too_short_discarded), and use of the LLM fallback
     (llm_fallback_segmentation).
     """
+    _seg_started = time.monotonic()
     original_text = _normalise_markdown_headings(_normalise_circled_digits(raw_text or ""))
     # Attempted labels first, from the original text: header stripping below
     # removes the block they live in.
@@ -944,7 +1064,9 @@ def segment_answers_with_warnings(
         return not rest or rest[0] in ":.-)]" or len(rest) <= 60
 
     seen_subparts = set()
-    for line_start, answer_start, label, _kind in markers:
+    for _marker_idx, (line_start, answer_start, label, _kind) in enumerate(markers):
+        if _marker_idx and _marker_idx % 4096 == 0:
+            _check_segmentation_deadline(_seg_started)
         if label == "__UNLABELED__":
             unlabeled.append((line_start, answer_start))
             continue
@@ -1032,7 +1154,10 @@ def segment_answers_with_warnings(
     if accepted:
         segments: dict = {}
         fragments: dict = {}
+        _too_short_warned = set()
         for i, (_, answer_start, label) in enumerate(accepted):
+            if i and i % 4096 == 0:
+                _check_segmentation_deadline(_seg_started)
             end = accepted[i + 1][0] if i + 1 < len(accepted) else len(raw_text)
             text = raw_text[answer_start:end].strip()
             # Strip leading exam boilerplate that may have been captured
@@ -1041,7 +1166,10 @@ def segment_answers_with_warnings(
             # but no longer silently.
             cleaned = _strip_segment_boilerplate(text) if text else ""
             if not cleaned:
-                if len(text) < 10 and label not in segments:
+                if (len(text) < 10 and label not in segments
+                        and label not in _too_short_warned
+                        and len(warnings) < _MAX_WARNINGS):
+                    _too_short_warned.add(label)
                     warnings.append(_warning(
                         "segment_too_short_discarded",
                         label,
